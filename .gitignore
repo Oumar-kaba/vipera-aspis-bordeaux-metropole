@@ -1,0 +1,16 @@
+# Données brutes (non publiées)
+data/*
+!data/README.md
+
+# Fichiers R / RStudio
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/
+analyse_vipera_aspis.html
+
+# Système
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,2209 @@
+---
+title: "Analyse herpétologique – Bordeaux Métropole"
+subtitle: "GLM, analyse de puissance et modèles d'occupancy"
+author: "Oumar KABA, Ndeye Penda DIATTA, COUNDOUL Serine Saliou"
+date: "2026-05-18"
+output:
+  html_document:
+    toc: true
+    toc_depth: 4
+    number_sections: true
+    theme: flatly
+    code_folding: hide
+editor_options:
+  chunk_output_type: console
+---
+
+---
+
+# Contexte général et logique de l'analyse
+
+---
+
+## Pourquoi ce projet ?
+
+Ce projet s'inscrit dans le cadre du suivi de la biodiversité à **Bordeaux
+Métropole** (28 communes). Des naturalistes de Cistude Nature réalisent des
+comptages de reptiles et d'amphibiens sur des transects dans des mailles de
+500 × 500 m, échantillonnées **3 à 4 fois par saison**. Les données couvrent
+les périodes **2018–2019 et 2022–2025** (interruption en 2020–2021).
+
+L'objectif statistique est double :
+
+1. Quantifier l'effet des **variables d'utilisation du sol**, notamment la
+   fraction de surface imperméabilisée (`MOS11`, buffer 500 m), sur la
+   présence et l'abondance de *Vipera aspis*.
+2. Évaluer la **robustesse** de ces estimations au regard du plan
+   d'échantillonnage, à travers des analyses de puissance réalisées
+   **préalablement** à toute interprétation des résultats.
+
+L'espèce cible est *Vipera aspis* (vipère aspic), espèce relativement commune
+dans les milieux naturels périurbains et sensible à l'artificialisation du sol.
+
+## Fil conducteur de l'analyse
+
+L'analyse suit une progression logique imposée par la structure des données
+et par les exigences du projet (Section 3 du cahier des charges) :
+
+| Étape | Méthode | Justification |
+|-------|---------|---------------|
+| 1 | Formatage & reconstruction des absences | Les naturalistes ne notent que les présences , les absences doivent être reconstruites par maille × année × passage |
+| 2 | GLM Binomial (présence/absence) | Modéliser l'effet de MOS11 sur la présence , approche standard la plus simple |
+| 3 | Diagnostic : séparation complète | Le GLM diverge — on documente pourquoi et ce que ça signifie biologiquement |
+| 4 | GLM Poisson (abondance) | Même analyse sur les comptages bruts , même diagnostic confirmé |
+| 5 | Analyse de puissance GLM | Requise explicitement : 25 sites × 6 ans × 3 passages, puis design mixte |
+| 6 | Vérification loi uniforme | Tester si la distribution de MOS11 change les conclusions sur D1 vs D2 |
+| 7 | Modèle d'occupancy | Séparer $\psi$ (occupancy) et $p$ (détection) , package `unmarked` |
+| 8 | Analyse de puissance occupancy | Même design — peut-on interpréter $\alpha_{\text{MOS11}}$ avec confiance ? |
+| 9 | Application sur données réelles | Formater pour `unmarked`, ajuster les modèles, modérer l'interprétation |
+| 10 | Carte des sites | Visualisation spatiale des mailles et des détections |
+
+Chaque méthode est accompagnée d'une justification de son usage, d'un
+diagnostic de ses résultats et d'une explication de la transition vers la
+méthode suivante.
+
+---
+
+# Chargement des packages et des données
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+```{r packages}
+# Charger les bibliothèques autorisées par le projet
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(unmarked)
+library(sf)
+library(leaflet)
+```
+
+```{r chargement-donnees}
+# Charger les trois fichiers sources du projet
+reptiles     <- read.csv2('data/Reptiles_up_to_2025_corrected.csv')
+landUsePer   <- read.csv('data/LandUsePer_BM_2025_cartoISea.csv')
+biodivercite <- read.csv('data/BiodiverCite_sites_up_to_2025.csv', sep = '\t')
+```
+
+---
+
+# Préparation et formatage des données
+
+---
+
+## Étape 1 - Harmonisation taxonomique
+
+### Pourquoi cette étape est indispensable
+
+Le fichier brut contient des enregistrements de *Vipera aspis* sous deux noms
+distincts : le nom d'espèce standard (*Vipera aspis* Linnaeus, 1758) et le
+nom de sous-espèce (*Vipera aspis zinnikeri* Kramer, 1958). Sans fusion, les
+comptages sont artificiellement divisés, ce qui sous-estime l'abondance réelle.
+
+*Vipera aspis zinnikeri* est la sous-espèce du Sud-Ouest de la France. Son
+regroupement avec *Vipera aspis* s.l. est biologiquement justifié : on modélise
+la réponse de l'espèce à l'imperméabilisation au niveau spécifique.
+
+```{r harmonisation-taxo}
+# Fusionner les deux dénominations sous un nom unique
+reptiles <- reptiles %>%
+  mutate(Nom_Taxon_Cite = ifelse(
+    Nom_Taxon_Cite %in% c(
+      'Vipera aspis (Linnaeus, 1758)',
+      'Vipera aspis zinnikeri Kramer, 1958'
+    ),
+    'Vipera aspis', Nom_Taxon_Cite
+  ))
+```
+
+## Étape 2 - Extraction de l'année
+
+La colonne `Date` est au format `YYYY-MM-DD`. On extrait l'année pour
+deux raisons : (1) structurer les données par **cycle annuel de suivi**,
+chaque année constituant une saison indépendante de prospection ; (2)
+permettre la reconstruction des absences à l'étape 3, qui requiert
+d'identifier toutes les visites réalisées par combinaison
+`(maille × année × passage)`.
+
+On utilise `as.Date()` plutôt que `substr()` pour bénéficier d'une
+détection explicite des dates mal formatées : toute date non conforme
+au format `YYYY-MM-DD` lèvera un avertissement au lieu de produire
+silencieusement une valeur incorrecte.
+
+```{r extraction-annee}
+# Extraire l'année depuis la colonne Date — as.Date() lève un warning
+# si une date est mal formatée, contrairement à substr()
+reptiles <- reptiles %>%
+  mutate(Annee = as.numeric(format(as.Date(Date), "%Y")))
+
+# Contrôle : vérifier l'absence de NA et les années couvertes
+cat("NA Annee :", sum(is.na(reptiles$Annee)), "\n")
+cat("Années disponibles :", sort(unique(reptiles$Annee)), "\n")
+```
+
+---
+
+## Étape 3 - Reconstruction des absences *(étape critique)*
+
+### Pourquoi cette étape est la plus délicate du formatage
+
+Les données brutes sont des **données de présence uniquement** : les
+naturalistes n'enregistrent une espèce que lorsqu'elle est observée. Une
+absence d'enregistrement peut correspondre à deux situations distinctes :
+
+1. **Absence vraie (zéro réel)** : l'espèce n'était pas présente lors de
+   cette visite , on doit créer un zéro.
+2. **Visite non réalisée** : le passage n'a pas eu lieu , on ne doit
+   **pas** créer de zéro, ce serait un faux zéro qui biaiserait les modèles.
+
+La distinction est fondamentale. Un faux zéro traité comme un vrai zéro
+introduit un biais systématique vers le bas dans l'estimation de la
+probabilité de présence et des taux d'occupancy.
+
+### Solution : reconstruction par `left_join` sur les visites réelles
+
+1. Extraire **toutes les visites réellement effectuées** (toutes espèces
+   confondues) comme référentiel des passages réalisés.
+2. `left_join` avec les observations de *Vipera aspis* : les `NA` issus du
+   join = visites réelles sans détection = vrais zéros.
+
+```{r visites-reelles}
+# Référentiel des visites effectivement réalisées (toutes espèces confondues)
+visites_reelles <- reptiles %>%
+  distinct(Code_Maille, Annee, Numero_Passage)
+```
+
+```{r abondance-espece}
+# Abondance de Vipera aspis aux visites avec détection uniquement
+esp_cible <- 'Vipera aspis'
+abond_sp <- reptiles %>%
+  filter(Nom_Taxon_Cite == esp_cible) %>%
+  group_by(Code_Maille, Annee, Numero_Passage) %>%
+  summarise(N = sum(Denombrement_Min, na.rm = TRUE), .groups = 'drop')
+```
+
+```{r absences-left-join}
+# Reconstruction des absences : NA après left_join = visite sans détection
+abond <- visites_reelles %>%
+  left_join(abond_sp, by = c('Code_Maille', 'Annee', 'Numero_Passage')) %>%
+  mutate(
+    N        = replace_na(N, 0),
+    presence = as.integer(N > 0)
+  )
+# Contrôle : nombre de visites reconstruites comme absences
+cat("Visites totales reconstituées :", nrow(abond), "\n")
+cat("Dont absences reconstruites   :", sum(abond$presence == 0), "\n")
+cat("Dont présences observées      :", sum(abond$presence == 1), "\n")
+cat("Taux de détection global      :", 
+    round(mean(abond$presence) * 100, 1), "%\n")
+```
+
+> ### Résultat du contrôle - Absences reconstruites
+>
+> Sur 573 passages réellement effectués, 557 (97.2 %) n'ont produit aucune
+> détection de *Vipera aspis* et ont été reconstruits comme absences vraies.
+> Seuls 16 passages (2.8 %) ont donné lieu à une observation positive,
+> concentrés sur 4 mailles distinctes. Ce taux de détection extrêmement
+> faible conditionne toute la suite de l'analyse : il est à l'origine de
+> la séparation quasi-complète dans les GLM et de la faible puissance des
+> designs d'échantillonnage.
+>
+> **16 détections ≠ 16 sites différents.** Ces 16 détections sont
+> concentrées sur seulement 4 mailles distinctes, soit ~4 passages positifs
+> par site en moyenne. Un modèle ajusté sur aussi peu de présences ne peut
+> pas produire d'estimations quantitatives fiables, c'est précisément ce
+> que les analyses de puissance et les diagnostics GLM vont démontrer.
+
+---
+
+## Étape 4 - Jointure des métadonnées
+
+On enrichit la base principale `abond` avec deux types de métadonnées,
+chacune jouant un rôle précis dans la suite de l'analyse :
+
+| Variable | Source | Rôle dans l'analyse |
+|----------|--------|---------------------|
+| `Date` | `reptiles` | Traçabilité temporelle des visites |
+| `Temperature` | `reptiles` | Covariable de détection candidate dans les modèles d'occupancy |
+| `Nom_lieu` | `biodivercite` | Étiquetage des sites sur la carte finale |
+| `Statut` (pérenne / flottant) | `biodivercite` | Distingue les deux designs d'échantillonnage — indispensable pour l'analyse de puissance |
+
+La jointure sur `meta_visites` utilise la clé composite
+`(Code_Maille, Annee, Numero_Passage)` pour garantir qu'une seule
+ligne de métadonnées est associée à chaque visite. La jointure sur
+`meta_lieux` utilise `Code_Maille` = `code_site` pour relier chaque
+maille à son descripteur de site.
+
+```{r meta-visites}
+# Extraire Date et Température depuis reptiles (une ligne par visite)
+meta_visites <- reptiles %>%
+  group_by(Code_Maille, Annee, Numero_Passage) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(Code_Maille, Annee, Numero_Passage, Nom_Transect, Date, Temperature)
+```
+
+```{r meta-lieux}
+# Extraire Nom_lieu et Statut depuis biodivercite
+meta_lieux <- biodivercite %>%
+  select(code_site, Nom_lieu, Statut) %>%
+  distinct()
+```
+
+```{r jointures-completes}
+# Double jointure : métadonnées de visite puis de lieu
+abond <- abond %>%
+  left_join(meta_visites, by = c('Code_Maille', 'Annee', 'Numero_Passage')) %>%
+  left_join(meta_lieux,   by = c('Code_Maille' = 'code_site'))
+```
+
+```{r controle-jointures}
+# Vérifier les NA introduits par les jointures
+cat("NA Nom_lieu   :", sum(is.na(abond$Nom_lieu)),   "\n")
+cat("NA Statut     :", sum(is.na(abond$Statut)),     "\n")
+cat("NA Date       :", sum(is.na(abond$Date)),       "\n")
+cat("NA Temperature:", sum(is.na(abond$Temperature)),"\n")
+cat("NA Code_Maille:", sum(is.na(abond$Code_Maille)), "\n")
+```
+
+> ### Résultat du contrôle de jointure
+>
+> Le contrôle révèle deux situations distinctes selon les variables :
+>
+> **Jointures sans perte (0 NA) :** les colonnes `Nom_lieu`, `Statut`,
+> `Date` et `Code_Maille` ne présentent aucune valeur manquante. Cela
+> confirme que chaque maille de `abond` possède un correspondant dans
+> `biodivercite` (clé `Code_Maille` = `code_site`) et que toutes les
+> visites du référentiel `visites_reelles` sont couvertes par
+> `meta_visites` sans rupture de clé. Les jointures sont complètes sur
+> ces quatre variables.
+>
+> **`Temperature` : 130 NA attendus et documentés.** Ces valeurs
+> manquantes ne sont pas un problème de jointure , elles reflètent
+> l'absence réelle de relevés thermiques sur le terrain : 82 NA en 2018
+> (année sans aucune mesure) et 48 NA en 2022 (relevés partiellement
+> absents). Ces 130 NA seront entièrement résolus à l'étape 5 par
+> imputation médiane en deux passes.
+>
+> Au total, la cohérence des trois fichiers sources (`reptiles`,
+> `biodivercite`, `landUsePer`) est validée sur les clés de jointure.
+> La seule intervention requise avant la modélisation concerne la
+> température, traitée à l'étape suivante.
+
+---
+
+## Étape 5 - Imputation de la température
+
+### Diagnostic des valeurs manquantes
+
+La température est une covariable de **détection** potentielle : la vipère
+thermorégule sous les abris artificiels et est plus détectable par temps chaud.
+Avant d'imputer, on vérifie la structure exacte des valeurs manquantes par année :
+
+```{r diagnostic-temperature}
+# Diagnostic des NA de température par année (avant imputation)
+meta_visites |>
+  dplyr::group_by(Annee) |>
+  dplyr::summarise(
+    n_total     = n(),
+    n_NA        = sum(is.na(Temperature)),
+    pct_NA      = round(mean(is.na(Temperature)) * 100, 1),
+    temp_min    = round(min(Temperature, na.rm = TRUE), 1),
+    temp_median = round(median(Temperature, na.rm = TRUE), 1),
+    temp_max    = round(max(Temperature, na.rm = TRUE), 1)
+  )
+```
+
+> ### Résultat du diagnostic
+>
+> La variable présente des lacunes structurelles concentrées sur deux années :
+> en **2018**, la totalité des 82 passages ne disposent d'aucune mesure de
+> température (100 % de NA) ; en **2022**, 48 passages sur 98 sont non
+> renseignés (49 %). Les années 2019, 2023, 2024 et 2025 sont complètes.
+> La plage de températures observées s'étend de **12 °C à 30 °C**, avec
+> des médianes annuelles stables entre 20 et 23 °C , valeurs biologiquement
+> cohérentes avec la phénologie de *Vipera aspis* dans le Sud-Ouest de la France.
+
+### Stratégie d'imputation en deux étapes
+
+Les deux étapes d'imputation sont déterminées par la nature des lacunes :
+
+- **Étape 1 - médiane par `(Annee × Passage)`** : pour 2022, des valeurs
+  observées existent dans la même année et au même passage, ce qui
+  permet une imputation contextuelle. Les 48 NA de 2022 sont résolus ici.
+- **Étape 2 - médiane globale par `Passage`** : pour 2018, aucune valeur
+  n'est disponible dans l'année. On utilise la médiane de l'ensemble des
+  autres années pour le même numéro de passage, afin de respecter la
+  saisonnalité (passage 1 = début de saison, plus frais que passage 3).
+  Les 82 NA de 2018 sont résolus ici.
+
+> **Limite importante :** les températures de 2018 sont **entièrement
+> imputées** et ne reflètent pas les conditions réelles de terrain. La
+> température ne doit pas être utilisée comme covariable principale dans
+> les GLM. Elle peut servir de covariable de détection dans les modèles
+> d'occupancy, à condition de mentionner explicitement cette limite.
+
+```{r imputation-temperature}
+# Étape 1 : médiane par Annee × Passage (résout les NA de 2022)
+abond <- abond %>%
+  group_by(Annee, Numero_Passage) %>%
+  mutate(Temperature = ifelse(
+    is.na(Temperature), median(Temperature, na.rm = TRUE), Temperature
+  )) %>%
+  ungroup()
+
+# Étape 2 : médiane globale par Passage (résout les NA de 2018)
+abond <- abond %>%
+  group_by(Numero_Passage) %>%
+  mutate(Temperature = ifelse(
+    is.na(Temperature), median(Temperature, na.rm = TRUE), Temperature
+  )) %>%
+  ungroup()
+# Vérification : plus aucun NA
+cat("NA Temperature après imputation :", sum(is.na(abond$Temperature)), "\n")
+```
+
+---
+
+## Étape 6 - Jointure avec MOS11 (buffer 500 m)
+
+### Justification du choix du buffer 500 m
+
+Le fichier `landUsePer` contient les fractions d'usage du sol pour plusieurs
+rayons de buffer (250, 500, 1000, 1500, 2000 m). On retient le **buffer 500 m**
+car il est congruent avec la taille de la maille (500 × 500 m), correspond
+à l'échelle du domaine vital de *Vipera aspis* (~100–500 m) et est recommandé
+par le cahier des charges du projet.
+
+**MOS11** = fraction de surface imperméabilisée (routes, parkings, bâtiments)
+dans ce buffer. Varie de 0 (milieu naturel) à 1 (100 % artificialisé).
+C'est notre covariable explicative principale.
+
+```{r jointure-mos11}
+# Filtrer buffer 500 m et sélectionner les colonnes utiles
+landuse_500 <- landUsePer %>%
+  filter(BufferSize == 500) %>%
+  select(ID, MOS11, X, Y)
+
+# Joindre MOS11 et coordonnées à la base principale
+abond <- abond %>%
+  left_join(landuse_500, by = c('Code_Maille' = 'ID'))
+```
+
+```{r controle-mos11}
+# Contrôle post-jointure : NA et distribution de MOS11
+cat("NA MOS11 :", sum(is.na(abond$MOS11)), "\n")
+cat("NA X     :", sum(is.na(abond$X)),     "\n")
+cat("NA Y     :", sum(is.na(abond$Y)),     "\n")
+
+cat("\nDistribution de MOS11 (par maille unique) :\n")
+abond %>%
+  distinct(Code_Maille, MOS11) %>%
+  summarise(
+    n_mailles  = n(),
+    MOS11_min  = round(min(MOS11,    na.rm = TRUE), 4),
+    MOS11_q25  = round(quantile(MOS11, 0.25, na.rm = TRUE), 4),
+    MOS11_med  = round(median(MOS11, na.rm = TRUE), 4),
+    MOS11_mean = round(mean(MOS11,   na.rm = TRUE), 4),
+    MOS11_q75  = round(quantile(MOS11, 0.75, na.rm = TRUE), 4),
+    MOS11_max  = round(max(MOS11,    na.rm = TRUE), 4),
+    pct_sous_5 = round(mean(MOS11 < 0.05) * 100, 1)
+  )
+```
+
+> ### Résultat du contrôle MOS11
+>
+> La jointure est complète (0 NA sur MOS11, X et Y) : toutes les mailles
+> de `abond` disposent d'une valeur d'imperméabilisation dans le fichier
+> `landUsePer` au buffer 500 m.
+>
+> La distribution de MOS11 couvre un **gradient large** (0.18 % à 78.6 %),
+> avec une médiane de 17.0 % et une moyenne de 20.8 %. Seulement 30.8 %
+> des 52 mailles (soit ~16 sites) ont une imperméabilisation inférieure à
+> 5 % , le reste du dispositif couvre des zones nettement plus urbanisées.
+> Ce gradient est en principe favorable à la modélisation de l'effet de
+> MOS11.
+>
+> **Paradoxe clé :** malgré ce gradient large, les détections de
+> *Vipera aspis* sont exclusivement concentrées dans les mailles à
+> MOS11 < 1.5 % (4 mailles sur 52). L'espèce est absente de la totalité
+> du reste du gradient, y compris les 16 mailles à MOS11 entre 1.5 % et
+> 5 %. C'est cette discontinuité brutale et non un gradient progressif
+> qui provoque la séparation quasi-complète dans les GLM et rend
+> impossible l'estimation quantitative de l'effet.
+
+---
+
+# Section 3.1.2 - Modèles linéaires généralisés (GLM)
+
+---
+
+## GLM Binomial - Probabilité de présence de *Vipera aspis*
+
+### Pourquoi commencer par un GLM Binomial ?
+
+Le GLM binomial est la **méthode de référence standard** pour modéliser une
+variable réponse binaire (présence = 1 / absence = 0). On commence par cette
+approche car : (1) ses hypothèses sont explicites et interprétables, (2) c'est
+le modèle que l'analyse de puissance va simuler, (3) si ce modèle fonctionne,
+il suffit , s'il échoue, son diagnostic éclaire la nature du problème.
+
+### Formulation mathématique complète
+
+**Distribution de la variable réponse :**
+
+$$Y_{itkh} \sim \text{Bernoulli}(p_{itkh})$$
+
+où $Y_{itkh} \in \{0, 1\}$ est la détection lors de la visite de la maille
+$i$, à l'année $t$, au passage $k$, sur le transect $h$.
+
+**Prédicteur linéaire et lien logit :**
+
+$$\text{logit}(p_{itkh}) = \log\!\left(\frac{p_{itkh}}{1 - p_{itkh}}\right) = \beta_0 + \beta_1 \times \text{MOS11}_i$$
+
+**Probabilité prédite :**
+
+$$p_{itkh} = \frac{e^{\beta_0 + \beta_1 \times \text{MOS11}_i}}{1 + e^{\beta_0 + \beta_1 \times \text{MOS11}_i}} = \text{logistic}(\beta_0 + \beta_1 \times \text{MOS11}_i)$$
+
+**Interprétation des paramètres :**
+
+| Paramètre | Signification | Échelle |
+|-----------|--------------|---------|
+| $\beta_0$ | Log-odds de présence en milieu naturel (MOS11 = 0) | Log-odds |
+| $e^{\beta_0}$ | Odds de présence en milieu naturel | Odds |
+| $\beta_1$ | Variation des log-odds pour +1 unité de MOS11 | Log-odds |
+| $e^{\beta_1}$ | Facteur multiplicatif sur les odds par +1 MOS11 | Odds ratio |
+
+**Signe attendu :** $\beta_1 < 0$ , l'imperméabilisation réduit la présence.
+
+### Hypothèses du modèle et leur validité
+
+**Hypothèse 1 - Indépendance :**
+
+**Violée.** MOS11 est fixe par site. Avec 18 passages par site (6 ans × 3
+passages), chaque valeur de MOS11 est répétée 18 fois. Le GLM "croit" avoir
+~936 observations indépendantes alors que l'information réelle sur MOS11 ne
+provient que de 52 valeurs distinctes (une par maille)  **pseudo-réplication**.
+
+Conséquence : SE de $\hat{\beta}_1$ sous-estimées d'un facteur ~$\sqrt{18}$,
+IC trop étroits, p-values trop petites.
+
+**Correction : agréger par maille.** Formulation binomiale agrégée :
+
+$$Y_i \sim \text{Binomial}(n_i, p_i), \quad \text{logit}(p_i) = \beta_0 + \beta_1 \times \text{MOS11}_i$$
+
+avec $n_i = 18$ visites par site permanent, et les 52 mailles comme unités
+statistiques réelles.
+
+**Hypothèse 2 — Distribution Bernoulli :**  Variable binaire 0/1.
+
+**Hypothèse 3 — Lien logit :**  Garantit $p \in [0, 1]$.
+
+```{r agregation-maille}
+# Agréger par maille : nombre de présences / nombre total de passages
+dat_maille <- abond %>%
+  group_by(Code_Maille, MOS11) %>%
+  summarise(
+    pres_tot   = sum(presence),
+    n_passages = n(),
+    taux       = mean(presence),
+    .groups    = 'drop'
+  )
+```
+
+```{r glm-binomial}
+# GLM binomial agrégé par maille — correction de la pseudo-réplication
+glm_binom <- glm(
+  cbind(pres_tot, n_passages - pres_tot) ~ MOS11,
+  data   = dat_maille,
+  family = binomial(link = 'logit')
+)
+summary(glm_binom)
+confint(glm_binom, level = 0.95)
+confint(glm_binom, level = 0.90)
+```
+
+### Diagnostic - Séparation complète
+
+```{r diagnostic-separation}
+# Distribution des détections par tranche de MOS11
+abond %>%
+  mutate(MOS11_cl = cut(MOS11, breaks = seq(0, 1, by = 0.1))) %>%
+  group_by(MOS11_cl) %>%
+  summarise(
+    n_visites  = n(),
+    n_presence = sum(presence),
+    taux_pct   = round(mean(presence) * 100, 1)
+  )
+```
+
+```{r type-maille}
+# Caractériser chaque maille selon son historique de détection
+dat_maille %>%
+  mutate(type = case_when(
+    pres_tot == 0          ~ 'Absence totale (jamais détectée)',
+    pres_tot == n_passages ~ 'Présence totale (toujours détectée)',
+    TRUE                   ~ 'Mixte (présence partielle)'
+  )) %>%
+  group_by(type) %>%
+  summarise(
+    n_mailles = n(),
+    MOS11_min = round(min(MOS11), 4),
+    MOS11_med = round(median(MOS11), 4),
+    MOS11_max = round(max(MOS11), 4)
+  )
+```
+
+> ### Résultat et diagnostic du GLM Binomial
+>
+> #### 1. Avertissement et convergence
+>
+> R émet *"fitted probabilities numerically 0 or 1 occurred"* et
+> l'algorithme Newton-Raphson atteint **12 itérations** (au lieu de 4–6
+> en conditions normales). Ces deux signaux indiquent une séparation
+> quasi-complète : MOS11 prédit l'absence avec une précision telle que
+> l'algorithme pousse $|\hat{\beta}_1| \to \infty$ sans converger.
+>
+> #### 2. Coefficient MOS11 : $\hat{\beta}_1 = -263.41$ (SE = 82.65, p = 0.00144)
+>
+> | Élément | Interprétation |
+> |---------|----------------|
+> | $\hat{\beta}_1 = -263$ | Artefact numérique sans signification biologique quantitative |
+> | Signe négatif | Direction robuste : MOS11 réduit la probabilité de présence |
+> | p = 0.00144 | L'effet négatif est statistiquement solide malgré la non-convergence |
+> | SE = 82.65 | Très large — reflète l'instabilité numérique, pas l'incertitude réelle |
+> | IC 95 % : [−457 ; −131] | Entièrement négatif, borne sup. loin de 0 — direction confirmée |
+>
+> #### 3. Intercept : $\hat{\beta}_0 = 0.254$ (p = 0.658, non significatif)
+>
+> $\text{logistic}(0.254) \approx 56\,\%$ de probabilité de présence
+> estimée quand MOS11 = 0. Non significativement différent de 50 %.
+> Résultat peu fiable car aucune maille n'a MOS11 = 0 dans les données
+> , c'est une extrapolation hors du support observé.
+>
+> #### 4. Réduction de déviance : 108.3 -- 37.8 (−70.5 points, 1 paramètre)
+>
+> MOS11 explique **65 % de la déviance nulle**. C'est le résultat le plus
+> robuste du modèle, indépendant des problèmes de convergence : MOS11
+> est un prédicteur dominant de la présence.
+>
+> #### 5. Distribution des détections par tranche de MOS11
+>
+> Les 16 présences sont **exclusivement concentrées dans la tranche
+> MOS11 ∈ (0, 0.1]** (203 visites, taux = 7.9 %). Toutes les autres
+> tranches (0.1–0.8) présentent un taux de détection strictement nul,
+> malgré 370 visites réalisées. C'est la démonstration empirique directe
+> de la séparation quasi-complète.
+>
+> #### 6. Caractérisation des mailles
+>
+> Le tableau `type-maille` révèle deux résultats importants :
+>
+> - **48 mailles** en absence totale (jamais détectées), avec MOS11
+>   allant de 0.18 % à 78.6 % (médiane 17.4 %). Même certaines mailles
+>   à très faible MOS11 n'ont jamais produit de détection.
+> - **4 mailles** en présence partielle (*mixte*), avec MOS11 entre
+>   0.36 % et **1.4 %** (médiane 1.33 %). Aucune maille n'est en
+>   "présence totale" , *Vipera aspis* n'est jamais détectée à chaque
+>   passage sur ses sites, ce qui confirme une **probabilité de
+>   détection $p < 1$** et justifie l'usage des modèles d'occupancy.
+>
+> #### 7. Interprétation biologique synthétique
+>
+> *Vipera aspis* présente un **seuil d'intolérance à l'imperméabilisation
+> autour de 1.4–1.5 %** : en dessous, la présence est possible (4 mailles
+> détectées) ; au-delà, l'absence est systématique (48 mailles). Ce seuil
+> très bas est cohérent avec les exigences écologiques de l'espèce en
+> milieux ouverts peu perturbés. La direction de l'effet ($\beta_1 < 0$)
+> est biologiquement robuste. Sa quantification précise reste impossible
+> avec ce design , c'est précisément l'objet de l'analyse de puissance.
+>
+> **Transition :** le GLM Poisson confirme que le même problème structurel
+> affecte les comptages. L'analyse de puissance évalue ensuite la capacité
+> du design à détecter l'effet dans des conditions moins extrêmes.
+
+---
+
+```{r plot-glm, fig.width=8, fig.height=5}
+# Taux de présence observé par maille en fonction de MOS11
+ggplot(dat_maille, aes(x = MOS11, y = taux)) +
+  geom_point(aes(size = n_passages), alpha = 0.65, color = '#085041') +
+  geom_smooth(
+    method      = 'glm',
+    formula     = y ~ x,
+    method.args = list(family = 'quasibinomial'),
+    color = '#1D9E75', fill = '#1D9E75', alpha = 0.15
+  ) +
+  scale_x_continuous(labels = scales::percent_format()) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1)) +
+  labs(
+    title    = 'Taux de présence de Vipera aspis en fonction de MOS11',
+    subtitle = 'Données agrégées par maille (n = 52) — buffer 500 m | taille ∝ nb passages',
+    x    = 'Fraction imperméabilisée (MOS11)',
+    y    = 'Taux de présence observé',
+    size = 'Nb passages'
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = 'right')
+```
+
+> ### Lecture du graphe
+>
+> **Structure générale :** le graphe oppose deux populations très distinctes.
+> À gauche (MOS11 < 2 %), 4 points avec des taux de présence non nuls
+> (entre ~10 % et ~70 %). À droite (MOS11 > 2 %), 48 points collés sur
+> l'axe des x à 0 % de présence, s'étalant jusqu'à 80 % d'imperméabilisation.
+> Il n'existe aucune zone de transition progressive : la rupture est brutale.
+>
+> **Les 4 mailles détectées :** les taux de présence observés varient de
+> ~10 % à ~70 % selon la maille, ce qui reflète une détectabilité imparfaite
+> ($p < 1$) , une vipère présente n'est pas vue à chaque passage. Le point
+> le plus grand (MOS11 ≈ 0.2 %, taux ≈ 70 %) est la maille la mieux
+> échantillonnée (~20 passages), ce qui lui confère le taux observé le plus
+> élevé.
+>
+> **La courbe quasibinomiale :** elle chute de ~25 % à MOS11 = 0 vers ~0 %
+> dès MOS11 = 2 %. L'enveloppe de confiance est très large près de 0 %
+> (cohérent avec l'intercept non significatif, p = 0.658) et se resserre
+> vers 0 pour les MOS11 élevés (absence certaine). Cette asymétrie de
+> l'incertitude est caractéristique de la séparation quasi-complète.
+>
+> **Ce que le graphe confirme visuellement :**
+> (1) le seuil écologique autour de 1.5 % d'imperméabilisation ;
+> (2) l'absence de tout gradient progressif qui permettrait d'estimer
+> quantitativement $\beta_1$ ;
+> (3) la grande majorité du gradient MOS11 (2–80 %) est biologiquement
+> "mort" pour *Vipera aspis* , toutes ces mailles sont des absences certaines.
+
+---
+
+## GLM de Poisson - Abondance de *Vipera aspis*
+
+### Pourquoi tester le GLM Poisson ?
+
+On teste le Poisson pour : (1) exploiter les **comptages** ($N \geq 0$) qui
+contiennent plus d'information qu'un simple 0/1, et (2) **documenter** si le
+même problème de séparation affecte aussi ce modèle, ce qui renforcerait la
+conclusion sur la nature structurelle du problème dans les données.
+
+### Formulation mathématique complète
+
+$$N_{itkh} \sim \text{Poisson}(\lambda_{itkh})$$
+
+$$\log(\lambda_{itkh}) = \beta_0 + \beta_1 \times \text{MOS11}_i$$
+
+$$\lambda_{itkh} = e^{\beta_0} \times e^{\beta_1 \times \text{MOS11}_i}$$
+
+**Interprétation :** $e^{\beta_1}$ est le facteur multiplicatif sur l'abondance
+espérée pour +1 unité de MOS11. Si $\hat{\beta}_1 = -2$ : $e^{-2} \approx 0.14$,
+soit une réduction de 86 % de l'abondance.
+
+```{r glm-poisson}
+# GLM Poisson sur données brutes (une ligne = une visite)
+glm_pois <- glm(
+  N ~ MOS11,
+  data   = abond,
+  family = poisson(link = 'log')
+)
+summary(glm_pois)
+confint(glm_pois, level = 0.95)
+confint(glm_pois, level = 0.90)
+```
+
+> ### Résultat et diagnostic du GLM Poisson
+>
+> #### 1. Convergence
+>
+> Même symptôme que le GLM Binomial : **12 itérations** de Fisher Scoring,
+> confirmant que le même problème structurel affecte les comptages.
+>
+> #### 2. Coefficient MOS11 : $\hat{\beta}_1 = -214.01$ (SE = 61.09, p = 0.000459)
+>
+> $e^{-214} \approx 0$ , le facteur multiplicatif sur l'abondance espérée
+> est numériquement nul au-delà du seuil. Comme pour le GLM Binomial,
+> cette valeur est un artefact numérique sans signification biologique
+> directe. La direction (négatif) et la significativité (p < 0.001) sont
+> robustes.
+>
+> #### 3. Intercept : $\hat{\beta}_0 = -0.114$ (p = 0.780, non significatif)
+>
+> $e^{-0.114} \approx 0.89$ , abondance espérée de 0.89 individu par
+> passage quand MOS11 = 0. Non significativement différent de 1.
+> Même réserve que pour le binomial : aucune maille n'a MOS11 = 0,
+> c'est une extrapolation hors support.
+>
+> #### 4. Réduction de déviance : 145.3 -- 63.5 (−81.8 points, 1 paramètre)
+>
+> MOS11 explique **56 % de la déviance nulle** sur 572 degrés de liberté
+> (573 visites). Résultat robuste mais à nuancer : le GLM Poisson utilise
+> toutes les visites individuelles sans agréger par site, ce qui introduit
+> une **pseudo-réplication** (573 lignes mais seulement 52 valeurs uniques
+> de MOS11). La p-value est donc artificiellement basse , les visites
+> répétées sur un même site ne sont pas indépendantes.
+>
+> #### 5. Comparaison des deux GLM
+>
+> | | GLM Binomial | GLM Poisson |
+> |---|:---:|:---:|
+> | Unité d'analyse | 52 mailles agrégées | 573 visites individuelles |
+> | $\hat{\beta}_1$ | −263 | −214 |
+> | SE | 83 | 61 |
+> | p-value | 0.00144 | 0.000459 |
+> | IC 95 % | [−457 ; −131] | [−354 ; −113] |
+> | Fisher iterations | 12 | 12 |
+> | Pseudo-réplication | Corrigée |  Présente |
+>
+> Les deux modèles convergent vers la même conclusion qualitative : effet
+> négatif fort de MOS11, non quantifiable. La p-value plus petite du
+> Poisson n'est pas un signe de meilleure puissance , elle est gonflée
+> par la pseudo-réplication.
+>
+> **Transition :** les deux GLM ayant échoué à quantifier l'effet, l'analyse
+> de puissance évalue si le design serait capable de le détecter dans des
+> conditions de données moins extrêmes (gradient progressif simulé).
+
+---
+
+# Section 3.1.2 (suite) - Analyse de puissance du GLM Binomial
+
+---
+
+## Principe de l'analyse de puissance
+
+Une **analyse de puissance par simulation Monte Carlo** répond à : *si l'effet
+de MOS11 existe réellement, quelle proportion des études reproduisant ce design
+le détecterait correctement ?*
+
+Elle distingue "l'effet n'existe pas" de "le design est trop faible pour le
+détecter". On simule des données **sans séparation complète** (effet réel mais
+estimable) pour évaluer la capacité du design.
+
+**Correction critique — pseudo-réplication dans la simulation :**
+La simulation correcte agrège par site ($S_i$ sur $n_i$ visites) avant
+d'ajuster le GLM. La version naïve (GLM Bernoulli sur toutes les lignes)
+sous-estime les SE d'un facteur $\sqrt{n_i}$ et **gonfle artificiellement
+la puissance** d'environ 15–20 points.
+
+### Formulation mathématique de la simulation
+
+Pour chaque site $i = 1, \ldots, 25$, sur $n_i = 6 \times 3 = 18$ visites :
+
+$$S_i = \sum_{j=1}^{n_i} Y_{ij} \sim \text{Binomial}(n_i,\, p_i)$$
+
+$$\text{logit}(p_i) = \beta_0 + \beta_1 \times \text{MOS11}_i, \quad \text{MOS11}_i \sim \text{Beta}(1.5, 4)$$
+
+Détection si la borne supérieure de l'IC de Wald est $< 0$ :
+
+$$\hat{\beta}_1 + z_{1-\alpha/2} \times \widehat{\text{SE}}(\hat{\beta}_1) < 0$$
+
+### Paramètres de simulation
+
+| Paramètre | Valeur | Justification |
+|-----------|--------|---------------|
+| $\beta_0$ | −0.85 | $\text{logistic}(-0.85) \approx 30\,\%$ de présence en milieu naturel |
+| $\beta_1$ fort | −2 | Réduction de 86 % des odds par unité de MOS11 |
+| $\beta_1$ modéré | −1 | Réduction de 63 % des odds par unité de MOS11 |
+| MOS11 | $\text{Beta}(1.5, 4)$ | Distribution empirique des sites de Bordeaux |
+| **$n_\text{yr}$** | **6** | **6 années de suivi — conforme au cahier des charges** |
+| $n_\text{pass}$ | 3 | 3 passages par an |
+| IC | 95 % et 90 % | Comparaison des seuils standard et assoupli |
+
+---
+
+## Design 1 : 25 sites × 6 ans × 3 passages
+
+```{r puissance-design1-fonction}
+# Simuler la puissance GLM binomial agrégé — Design 1 (n_yr = 6)
+sim_pow_d1 <- function(n_sites, n_yr, n_pass, b0, b1,
+                        ci_lvl = 0.95, n_sim = 1000) {
+  z    <- qnorm(1 - (1 - ci_lvl) / 2)
+  n_vi <- n_yr * n_pass  # 6 × 3 = 18 visites par site
+  det  <- vapply(seq_len(n_sim), function(i) {
+    mos <- rbeta(n_sites, 1.5, 4)
+    S   <- rbinom(n_sites, n_vi, plogis(b0 + b1 * mos))
+    dat <- data.frame(S = S, echec = n_vi - S, mos = mos)
+    fit <- tryCatch(
+      glm(cbind(S, echec) ~ mos, data = dat, family = binomial),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) return(FALSE)
+    b  <- coef(fit)['mos']
+    se <- sqrt(vcov(fit)['mos', 'mos'])
+    !is.na(b + z * se) && (b + z * se) < 0
+  }, logical(1))
+  round(mean(det, na.rm = TRUE), 3)
+}
+```
+
+```{r puissance-design1-resultats}
+# Calculer la puissance pour 4 scénarios — Design 1
+set.seed(42)
+res_d1 <- data.frame(
+  Effet     = rep(c('Fort (β1=-2)', 'Modéré (β1=-1)'), each = 2),
+  IC        = rep(c('95%', '90%'), 2),
+  Puissance = c(
+    sim_pow_d1(25, 6, 3, -0.85, -2, 0.95),
+    sim_pow_d1(25, 6, 3, -0.85, -2, 0.90),
+    sim_pow_d1(25, 6, 3, -0.85, -1, 0.95),
+    sim_pow_d1(25, 6, 3, -0.85, -1, 0.90)
+  )
+)
+res_d1
+```
+
+> ### Interprétation - Design 1 (25 sites × 6 ans × 3 passages)
+>
+> | Scénario | IC | Puissance | Verdict |
+> |----------|----|:---------:|---------|
+> | Fort ($\beta_1 = -2$) | 95 % | **75.9 %** |  Juste en dessous du seuil 80 % |
+> | Fort ($\beta_1 = -2$) | 90 % | **85.4 %** |  Dépasse 80 %  mais α = 10 % |
+> | Modéré ($\beta_1 = -1$) | 95 % | **29.5 %** |  Très insuffisant |
+> | Modéré ($\beta_1 = -1$) | 90 % | **44.0 %** |  Insuffisant |
+>
+> **Effet fort à IC 95 % (75.9 %) :** le design manque de peu le seuil
+> conventionnel de 80 %. Dans ~24 % des études reproduisant ce design
+> avec un effet fort réel, on conclurait à tort à l'absence d'effet
+> (erreur de type II). Le résultat est proche mais pas suffisant pour
+> une interprétation confiante.
+>
+> **Effet fort à IC 90 % (85.4 %) :** le seuil de 80 % est atteint, mais
+> au prix d'un risque d'erreur de type I de 10 % au lieu de 5 %. Ce
+> compromis est difficile à justifier dans un rapport scientifique.
+>
+> **Effet modéré à IC 95 % (29.5 %) :** un effet modéré est quasi-indétectable.
+> Dans plus de 70 % des études, on manquerait un effet réel de cette taille.
+>
+> **Raison fondamentale :** l'unité statistique réelle pour $\beta_1$ est
+> le **site** (25 mailles), pas la visite. Les 18 répétitions par site
+> estiment la variabilité intra-site mais n'apportent aucune information
+> supplémentaire sur la relation MOS11 ~ présence. Pour atteindre 80 %
+> à IC 95 % pour un effet fort, il faut augmenter le **nombre de sites**.
+>
+> **IC 90 % vs 95 % :** passer à IC 90 % améliore la puissance de ~10 points
+> mais représente un compromis statistique difficile à justifier dans un
+> rapport scientifique. Il est préférable d'augmenter le nombre de sites.
+
+---
+
+## Design 2 : 20 sites permanents + 5 flottants par an
+
+### Formulation mathématique
+
+Permanents ($i = 1, \ldots, 20$, 6 ans × 3 passages = 18 visites) :
+
+$$S_i^{(\text{perm})} \sim \text{Binomial}(18,\, p_i)$$
+
+Flottants ($i = 21, \ldots, 50$, 1 an × 3 passages = 3 visites) :
+
+$$S_i^{(\text{flott})} \sim \text{Binomial}(3,\, p_i)$$
+
+GLM sur les 20 + 30 = 50 unités agrégées, pondérées par $n_i$ :
+
+$$\text{logit}(p_i) = \beta_0 + \beta_1 \times \text{MOS11}_i, \quad i = 1, \ldots, 50$$
+
+> **Note :** avec 6 ans et 5 flottants/an, on obtient $5 \times 6 = 30$
+> flottants distincts (contre 25 avec 5 ans). Le Design 2 dispose donc de
+> 20 + 30 = 50 valeurs uniques de MOS11.
+
+```{r puissance-design2-fonction}
+# Simuler la puissance GLM binomial agrégé — Design 2 (n_yr = 6)
+sim_pow_d2 <- function(n_perm, n_yr, n_pass, n_flott_yr,
+                        b0, b1, ci_lvl = 0.95, n_sim = 1000) {
+  z       <- qnorm(1 - (1 - ci_lvl) / 2)
+  n_vi_p  <- n_yr * n_pass       # permanents : 6 × 3 = 18 visites
+  n_vi_f  <- n_pass              # flottants  : 3 visites
+  n_flott <- n_flott_yr * n_yr   # total flottants : 5 × 6 = 30
+  det <- vapply(seq_len(n_sim), function(i) {
+    mos_p <- rbeta(n_perm,  1.5, 4)
+    S_p   <- rbinom(n_perm,  n_vi_p, plogis(b0 + b1 * mos_p))
+    mos_f <- rbeta(n_flott, 1.5, 4)
+    S_f   <- rbinom(n_flott, n_vi_f, plogis(b0 + b1 * mos_f))
+    dat <- data.frame(
+      S     = c(S_p,   S_f),
+      ntot  = c(rep(n_vi_p, n_perm), rep(n_vi_f, n_flott)),
+      mos   = c(mos_p, mos_f)
+    )
+    dat$echec <- dat$ntot - dat$S
+    fit <- tryCatch(
+      glm(cbind(S, echec) ~ mos, data = dat, family = binomial),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) return(FALSE)
+    b  <- coef(fit)['mos']
+    se <- sqrt(vcov(fit)['mos', 'mos'])
+    !is.na(b + z * se) && (b + z * se) < 0
+  }, logical(1))
+  round(mean(det, na.rm = TRUE), 3)
+}
+```
+
+```{r puissance-design2-resultats}
+set.seed(42)
+res_d2 <- data.frame(
+  Effet     = rep(c('Fort (β1=-2)', 'Modéré (β1=-1)'), each = 2),
+  IC        = rep(c('95%', '90%'), 2),
+  Puissance = c(
+    sim_pow_d2(20, 6, 3, 5, -0.85, -2, 0.95),
+    sim_pow_d2(20, 6, 3, 5, -0.85, -2, 0.90),
+    sim_pow_d2(20, 6, 3, 5, -0.85, -1, 0.95),
+    sim_pow_d2(20, 6, 3, 5, -0.85, -1, 0.90)
+  )
+)
+res_d2
+```
+
+> ### Interprétation - Design 2 vs Design 1
+>
+> | Scénario | IC | Design 1 | Design 2 | Écart |
+> |----------|----|:--------:|:--------:|:-----:|
+> | Fort ($\beta_1 = -2$) | 95 % | 75.9 % | **77.7 %** | +1.8 pt |
+> | Fort ($\beta_1 = -2$) | 90 % | 85.4 % | **86.1 %** | +0.7 pt |
+> | Modéré ($\beta_1 = -1$) | 95 % | 29.5 % | **31.1 %** | +1.6 pt |
+> | Modéré ($\beta_1 = -1$) | 90 % | 44.0 % | **45.2 %** | +1.2 pt |
+>
+> Le Design 2 est légèrement supérieur au Design 1 dans tous les scénarios,
+> mais les écarts sont très faibles (< 2 points). Cela s'explique par
+> l'équivalence mathématique :
+>
+> $$\text{30 flottants} \times \frac{3 \text{ visites}}{18 \text{ visites}} = 5 \text{ permanents équivalents}$$
+>
+> Le Design 2 (20 permanents + 30 flottants) est statistiquement équivalent
+> à un Design 1 avec **25 permanents** , soit exactement le Design 1.
+> Ce gain minimal ne justifie pas de choisir l'un ou l'autre sur ce seul
+> critère de puissance. Le Design 2 se justifie davantage pour son intérêt
+> **longitudinal** (suivi des tendances sur les permanents) et sa
+> **diversification spatiale** (flottants couvrant de nouvelles zones du
+> gradient MOS11).
+
+---
+
+## Visualisation comparative - Beta(1.5, 4)
+
+```{r plot-puissance-glm, fig.width=9.5, fig.height=5.5}
+dat_pow <- bind_rows(
+  mutate(res_d1, Design = 'Design 1 — 25 sites × 6 ans × 3 pass.'),
+  mutate(res_d2, Design = 'Design 2 — 20 perm. + 5 flottants/an')
+)
+
+ggplot(dat_pow, aes(x = Design, y = Puissance,
+                    fill = interaction(Effet, IC))) +
+  geom_col(position = position_dodge(width = 0.82), width = 0.75) +
+  geom_hline(yintercept = 0.80, linetype = 'dashed',
+             color = 'red', linewidth = 0.8) +
+  annotate('text', x = 1.5, y = 0.83,
+           label = 'Seuil conventionnel 80%', color = 'red', size = 3.5) +
+  scale_fill_manual(
+    values = c('#085041', '#1D9E75', '#633806', '#EF9F27'),
+    labels = c('Fort – IC 90%', 'Fort – IC 95%',
+               'Modéré – IC 90%', 'Modéré – IC 95%')
+  ) +
+  scale_y_continuous(limits = c(0, 1),
+                     labels = scales::percent_format(),
+                     breaks = seq(0, 1, 0.1)) +
+  labs(
+    title    = 'Analyse de puissance GLM binomial — MOS11 ~ Beta(1.5, 4)',
+    subtitle = '25 sites × 6 ans × 3 passages | β0 = -0.85 | 1000 simulations',
+    x = NULL, y = 'Puissance empirique', fill = 'Scénario'
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position  = 'bottom',
+    legend.direction = 'horizontal',
+    legend.title     = element_text(size = 9),
+    legend.text      = element_text(size = 8)
+  )
+```
+
+> ### Lecture de la visualisation
+>
+> Le graphe oppose 4 scénarios (couleurs) pour les deux designs (axe x),
+> avec la ligne rouge pointillée matérialisant le seuil conventionnel de 80 %.
+>
+> **Un seul scénario dépasse le seuil :** les barres vert foncé
+> (*Fort – IC 90 %*) dépassent 80 % dans les deux designs (D1 : 85.4 %,
+> D2 : 86.1 %). C'est le seul cas où le dispositif peut être considéré
+> comme adéquat — mais au prix d'un risque d'erreur de type I de 10 %.
+>
+> **L'effet fort à IC 95 % (barres vert clair) effleure le seuil** sans
+> le franchir (D1 : 75.9 %, D2 : 77.7 %). La différence avec le seuil
+> (~4 points) illustre la limite du dispositif : avec seulement 25 sites,
+> la puissance reste insuffisante même pour un effet fort.
+>
+> **L'effet modéré est très loin du seuil** dans tous les cas : entre
+> 29.5 % (IC 95 %) et 44.0 % (IC 90 %) pour D1. Ces barres basses
+> (brune et orange) confirment qu'un effet de taille réelle sur le terrain
+> serait quasi-indétectable avec ce design.
+>
+> **D1 ≈ D2 visuellement :** les barres des deux designs sont quasi
+> superposables. Cette quasi-identité visuelle confirme l'équivalence
+> mathématique des deux designs ($30 \times \frac{3}{18} = 5$ permanents
+> équivalents) : ajouter des flottants n'apporte pas de gain substantiel
+> sur la puissance GLM.
+
+---
+
+## Vérification avec la loi uniforme - Design 1 vs Design 2
+
+### Pourquoi cette vérification ?
+
+Avec Beta(1.5, 4), les valeurs de MOS11 sont concentrées à gauche (moyenne
+≈ 0.27, variance ≈ 0.031). Les flottants et permanents tirent souvent des
+valeurs dans les mêmes zones, limitant la diversification du gradient et
+écrasant la différence entre designs. La $\mathcal{U}(0, 1)$ est le **cas
+idéal** : variance = 1/12 ≈ 0.083 (2.7× plus grande), chaque site couvre
+une zone unique du gradient $[0, 1]$.
+
+**Seul changement :** `rbeta(n, 1.5, 4)` → `runif(n, 0, 1)`. Tout le reste
+est identique.
+
+```{r puissance-uniforme-fonctions}
+# Design 1 — Uniforme(0,1)
+sim_pow_d1_unif <- function(n_sites, n_yr, n_pass, b0, b1,
+                              ci_lvl = 0.95, n_sim = 1000) {
+  z    <- qnorm(1 - (1 - ci_lvl) / 2)
+  n_vi <- n_yr * n_pass
+  det  <- vapply(seq_len(n_sim), function(i) {
+    mos <- runif(n_sites, 0, 1)
+    S   <- rbinom(n_sites, n_vi, plogis(b0 + b1 * mos))
+    dat <- data.frame(S = S, echec = n_vi - S, mos = mos)
+    fit <- tryCatch(
+      glm(cbind(S, echec) ~ mos, data = dat, family = binomial),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) return(FALSE)
+    b  <- coef(fit)['mos']
+    se <- sqrt(vcov(fit)['mos', 'mos'])
+    !is.na(b + z * se) && (b + z * se) < 0
+  }, logical(1))
+  round(mean(det, na.rm = TRUE), 3)
+}
+
+# Design 2 — Uniforme(0,1)
+sim_pow_d2_unif <- function(n_perm, n_yr, n_pass, n_flott_yr,
+                              b0, b1, ci_lvl = 0.95, n_sim = 1000) {
+  z       <- qnorm(1 - (1 - ci_lvl) / 2)
+  n_vi_p  <- n_yr * n_pass
+  n_vi_f  <- n_pass
+  n_flott <- n_flott_yr * n_yr
+  det <- vapply(seq_len(n_sim), function(i) {
+    mos_p <- runif(n_perm,  0, 1)
+    S_p   <- rbinom(n_perm,  n_vi_p, plogis(b0 + b1 * mos_p))
+    mos_f <- runif(n_flott, 0, 1)
+    S_f   <- rbinom(n_flott, n_vi_f, plogis(b0 + b1 * mos_f))
+    dat <- data.frame(
+      S     = c(S_p,   S_f),
+      ntot  = c(rep(n_vi_p, n_perm), rep(n_vi_f, n_flott)),
+      mos   = c(mos_p, mos_f)
+    )
+    dat$echec <- dat$ntot - dat$S
+    fit <- tryCatch(
+      glm(cbind(S, echec) ~ mos, data = dat, family = binomial),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) return(FALSE)
+    b  <- coef(fit)['mos']
+    se <- sqrt(vcov(fit)['mos', 'mos'])
+    !is.na(b + z * se) && (b + z * se) < 0
+  }, logical(1))
+  round(mean(det, na.rm = TRUE), 3)
+}
+```
+
+```{r puissance-uniforme-resultats}
+set.seed(42)
+res_d1_unif <- data.frame(
+  Effet     = rep(c('Fort (β1=-2)', 'Modéré (β1=-1)'), each = 2),
+  IC        = rep(c('95%', '90%'), 2),
+  Puissance = c(
+    sim_pow_d1_unif(25, 6, 3, -0.85, -2, 0.95),
+    sim_pow_d1_unif(25, 6, 3, -0.85, -2, 0.90),
+    sim_pow_d1_unif(25, 6, 3, -0.85, -1, 0.95),
+    sim_pow_d1_unif(25, 6, 3, -0.85, -1, 0.90)
+  )
+)
+res_d2_unif <- data.frame(
+  Effet     = rep(c('Fort (β1=-2)', 'Modéré (β1=-1)'), each = 2),
+  IC        = rep(c('95%', '90%'), 2),
+  Puissance = c(
+    sim_pow_d2_unif(20, 6, 3, 5, -0.85, -2, 0.95),
+    sim_pow_d2_unif(20, 6, 3, 5, -0.85, -2, 0.90),
+    sim_pow_d2_unif(20, 6, 3, 5, -0.85, -1, 0.95),
+    sim_pow_d2_unif(20, 6, 3, 5, -0.85, -1, 0.90)
+  )
+)
+res_d1_unif
+res_d2_unif
+```
+
+```{r plot-uniforme-designs, fig.width=9.5, fig.height=5.5}
+dat_pow_unif <- bind_rows(
+  mutate(res_d1_unif, Design = 'Design 1 — 25 sites × 6 ans × 3 pass.'),
+  mutate(res_d2_unif, Design = 'Design 2 — 20 perm. + 5 flottants/an')
+)
+
+ggplot(dat_pow_unif, aes(x = Design, y = Puissance,
+                          fill = interaction(Effet, IC))) +
+  geom_col(position = position_dodge(width = 0.82), width = 0.75) +
+  geom_hline(yintercept = 0.80, linetype = 'dashed',
+             color = 'red', linewidth = 0.8) +
+  annotate('text', x = 1.5, y = 0.83,
+           label = 'Seuil conventionnel 80%', color = 'red', size = 3.5) +
+  scale_fill_manual(
+    values = c('#085041', '#1D9E75', '#633806', '#EF9F27'),
+    labels = c('Fort – IC 90%', 'Fort – IC 95%',
+               'Modéré – IC 90%', 'Modéré – IC 95%')
+  ) +
+  scale_y_continuous(limits = c(0, 1),
+                     labels = scales::percent_format(),
+                     breaks = seq(0, 1, 0.1)) +
+  labs(
+    title    = 'Analyse de puissance GLM binomial — MOS11 ~ Uniforme(0, 1)',
+    subtitle = '25 sites × 6 ans × 3 passages | β0 = -0.85 | 1000 simulations',
+    x = NULL, y = 'Puissance empirique', fill = 'Scénario'
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position  = 'bottom',
+    legend.direction = 'horizontal',
+    legend.title     = element_text(size = 9),
+    legend.text      = element_text(size = 8)
+  )
+```
+
+> ### Interprétation - Uniforme D1 vs D2
+>
+> **La puissance globale augmente très fortement** par rapport à la Beta :
+>
+> | Scénario | Beta D1 | Uniforme D1 | Gain |
+> |----------|:-------:|:-----------:|:----:|
+> | Fort IC 95 % | 75.9 % | **97.7 %** | +21.8 pts |
+> | Fort IC 90 % | 85.4 % | **99.5 %** | +14.1 pts |
+> | Modéré IC 95 % | 29.5 % | **68.1 %** | +38.6 pts |
+> | Modéré IC 90 % | 44.0 % | **77.1 %** | +33.1 pts |
+>
+> Ce gain massif est attendu : avec $\mathcal{U}(0,1)$, la variance de MOS11
+> est $\frac{1}{12} = 0.0833$, soit **2.73× plus grande** que celle de
+> Beta(1.5, 4) (0.0305). Les SE de $\hat{\beta}_1$ sont réduites d'un
+> facteur $\sqrt{2.73} \approx 1.65$, ce qui améliore mécaniquement la
+> puissance.
+>
+> **La différence D1 vs D2 reste infime (~1 point) même sous l'uniforme :**
+>
+> | Scénario | D1 | D2 | Écart |
+> |----------|:--:|:--:|:-----:|
+> | Fort IC 95 % | 97.7 % | 97.5 % | −0.2 pt |
+> | Fort IC 90 % | 99.5 % | 99.3 % | −0.2 pt |
+> | Modéré IC 95 % | 68.1 % | 68.9 % | +0.8 pt |
+> | Modéré IC 90 % | 77.1 % | 79.1 % | +2.0 pts |
+>
+> C'est la démonstration formelle que la quasi-équivalence D1 ≈ D2 est une
+> propriété **mathématique** du GLM binomial agrégé, indépendante de la
+> distribution de MOS11 :
+>
+> $$\text{30 flottants} \times \frac{3 \text{ visites}}{18 \text{ visites}} = 5 \text{ permanents équivalents}$$
+>
+> Le Design 2 (20 permanents + 30 flottants) est statistiquement équivalent
+> à un Design 1 de **25 permanents**  d'où l'égalité quasi-parfaite des
+> puissances.
+>
+> Sous l'uniforme, le modéré à IC 90 % atteint **77.1 % (D1) et 79.1 % (D2)**
+>  très proche du seuil 80 %. Cela montre que la sous-puissance observée
+> avec la Beta est en grande partie due à la **concentration des sites dans
+> la zone 0–5 % de MOS11** (variance faible), et non seulement au nombre
+> de sites. Dans les données réelles de Bordeaux, MOS11 est encore plus
+> concentré que sous la Beta , la puissance effective est donc inférieure
+> à celle estimée par simulation.
+>
+> **Conclusion :** la vérification avec la loi uniforme confirme deux résultats.
+> D'abord, la quasi-équivalence D1 ≈ D2 est une propriété structurelle du
+> GLM binomial agrégé, indépendante de la distribution de MOS11 : les
+> 30 flottants à 3 passages n'équivalent qu'à 5 permanents supplémentaires,
+> ce qui ne modifie pas substantiellement la puissance. Ensuite, la
+> sous-puissance observée avec la Beta n'est pas un artefact de cette
+> distribution : même dans le cas idéal (uniforme), l'effet modéré à
+> IC 95 % n'atteint que 68–69 %, en dessous du seuil de 80 %. La faiblesse
+> du dispositif tient donc conjointement au faible nombre de sites (25) et
+> à la concentration du gradient MOS11 réel sous 5 % d'imperméabilisation.
+
+---
+
+# Section 3.2 - Modèles d'occupancy
+
+---
+
+## Pourquoi passer aux modèles d'occupancy ?
+
+Les GLM souffrent d'une **limitation conceptuelle fondamentale** : une
+non-détection est traitée comme une absence certaine. Or, une vipère peut être
+présente sur un site mais non visible (sous une pierre, inactive par temps frais,
+non croisée sur le transect). La probabilité de détection $p < 1$ biaise
+l'estimation de la présence vers le bas.
+
+**Le modèle d'occupancy (MacKenzie et al. 2002)** sépare deux processus :
+
+1. **Occupancy** $\psi_i$ : probabilité que l'espèce soit *réellement présente*
+2. **Détection** $p_{ijk}$ : probabilité de *détecter* l'espèce *sachant qu'elle est présente*
+
+Les **répétitions de passages** permettent d'estimer ces deux probabilités
+séparément. Si 0/3 détections sont observées et $\hat{p} = 40\,\%$, la
+probabilité d'absence vraie est bien supérieure à celle d'une non-détection
+répétée — information que le GLM ne peut pas exploiter.
+
+---
+
+## Formulation théorique complète
+
+### Niveau 1 — Occupancy
+
+$$z_i \sim \text{Bernoulli}(\psi_i), \quad \text{logit}(\psi_i) = \alpha_0 + \alpha_1 \times \text{MOS11}_i$$
+
+### Niveau 2 — Détection
+
+$$y_{ijk} \mid z_i \sim \text{Bernoulli}(z_i \times p_{ijk}), \quad \text{logit}(p_{ijk}) = \beta_0 + \beta_1 \times \text{Passage}_k$$
+
+### Vraisemblance marginale
+
+$$\mathcal{L}(\psi_i, p_{ijk} \mid \mathbf{y}_i) = \begin{cases} \psi_i \prod_{jk} p_{ijk}^{y_{ijk}}(1-p_{ijk})^{1-y_{ijk}} & \text{si } \sum_{jk} y_{ijk} > 0 \\ \psi_i \prod_{jk}(1-p_{ijk}) + (1-\psi_i) & \text{si } \sum_{jk} y_{ijk} = 0 \end{cases}$$
+
+---
+
+## Section 3.2.1 - Analyse de puissance sur données simulées
+
+### Paramètres de simulation
+
+| Paramètre | Valeur | Justification |
+|-----------|--------|---------------|
+| $\psi_0$ | 1.0 | $\text{logistic}(1) \approx 73\,\%$ d'occupancy en milieu naturel |
+| $\alpha_1$ fort | −3 | Forte réduction de $\psi$ avec MOS11 |
+| $\alpha_1$ modéré | −2 | Réduction modérée |
+| $p$ | 0.5 | Détectabilité par passage ≈ 50 % , réaliste pour la vipère |
+| $n_\text{yr}$ | **6** | **Conforme au cahier des charges** |
+| MOS11 | $\text{Beta}(1.5, 4)$ | Distribution empirique |
+
+---
+
+### Design 1 : 25 sites × 6 ans × 3 passages
+
+```{r pow-occu-d1-fonction}
+# Simuler la puissance du modèle d'occupancy — Design 1 (n_yr = 6)
+sim_pow_occu_d1 <- function(n_sites, n_yr, n_pass,
+                              psi0, a_mos, p_det,
+                              ci_lvl = 0.95, n_sim = 500) {
+  z_wald <- qnorm(1 - (1 - ci_lvl) / 2)
+  n_occ  <- n_yr * n_pass  # 6 × 3 = 18 occasions par site
+  det <- vapply(seq_len(n_sim), function(i) {
+    mos  <- rbeta(n_sites, 1.5, 4)
+    psi  <- plogis(psi0 + a_mos * mos)
+    z_st <- rbinom(n_sites, 1, psi)
+    if (sum(z_st) < 2 | sum(z_st) > (n_sites - 2)) return(FALSE)
+    y_mat <- matrix(0L, nrow = n_sites, ncol = n_occ)
+    for (s in which(z_st == 1))
+      y_mat[s, ] <- rbinom(n_occ, 1, p_det)
+    umf <- unmarkedFrameOccu(
+      y        = y_mat,
+      siteCovs = data.frame(MOS11 = mos)
+    )
+    fit <- tryCatch(suppressWarnings(occu(~ 1 ~ MOS11, data = umf)),
+                    error = function(e) NULL)
+    if (is.null(fit)) return(FALSE)
+    vc <- tryCatch(vcov(fit), error = function(e) NULL)
+    if (is.null(vc) || any(is.nan(diag(vc)) | diag(vc) < 0)) return(FALSE)
+    cf  <- coef(fit); se <- sqrt(diag(vc))
+    idx <- grep('psi\\(MOS11\\)', names(cf))
+    if (length(idx) == 0) return(FALSE)
+    !is.na(cf[idx] + z_wald * se[idx]) && (cf[idx] + z_wald * se[idx]) < 0
+  }, logical(1))
+  round(mean(det, na.rm = TRUE), 3)
+}
+```
+
+```{r pow-occu-d1-resultats}
+set.seed(42)
+res_occu_d1 <- data.frame(
+  Effet     = rep(c('Fort (α=-3)', 'Modéré (α=-2)'), each = 2),
+  IC        = rep(c('95%', '90%'), 2),
+  Puissance = c(
+    sim_pow_occu_d1(25, 6, 3, 1.0, -3, 0.5, 0.95),
+    sim_pow_occu_d1(25, 6, 3, 1.0, -3, 0.5, 0.90),
+    sim_pow_occu_d1(25, 6, 3, 1.0, -2, 0.5, 0.95),
+    sim_pow_occu_d1(25, 6, 3, 1.0, -2, 0.5, 0.90)
+  )
+)
+res_occu_d1
+```
+
+> ### Interprétation - Puissance occupancy Design 1
+>
+> | Effet | IC | Puissance | Verdict |
+> |-------|:--:|:---------:|---------|
+> | Fort (α=−3) | 95 % | **0.144** |  Très insuffisant |
+> | Fort (α=−3) | 90 % | **0.282** |  Insuffisant |
+> | Modéré (α=−2) | 95 % | **0.064** |  Catastrophique |
+> | Modéré (α=−2) | 90 % | **0.204** |  Catastrophique |
+>
+> La puissance du modèle d'occupancy est **encore plus faible** que celle
+> du GLM avec le même design (rappel : 75.9 % pour l'effet fort à IC 95 %).
+> Le modèle estime deux processus simultanément ($\psi$ et $p$), ce qui
+> consomme davantage d'information. Avec seulement 25 sites, cette
+> information est insuffisante pour estimer $\alpha_1$ avec précision.
+>
+> **Peut-on interpréter l'effet avec confiance ?** Non. Une puissance de
+> 14.4 % pour l'effet fort à IC 95 % signifie que dans **85.6 % des cas**,
+> on manquera un effet réel pourtant fort. Pour l'effet modéré à IC 95 %,
+> ce taux d'échec atteint **93.6 %** , quasi-certitude de rater l'effet.
+>
+> Un résultat non significatif sur $\alpha_1$ ne doit donc **jamais**
+> être interprété comme une absence d'effet de MOS11 sur l'occupancy.
+> C'est quasi-systématiquement un manque de puissance, pas une absence
+> d'effet biologique.
+>
+> **IC 90 % vs 95 % :** passer à IC 90 % améliore la puissance de ~14 points
+> pour l'effet fort (14.4 % - 28.2 %) et de ~14 points pour l'effet modéré
+> (6.4 % - 20.4 %). Ce gain est réel mais insuffisant : même à IC 90 %,
+> la puissance reste très loin du seuil de 80 % dans tous les scénarios.
+> Assouplir le seuil de décision ne compense pas le manque fondamental
+> de sites.
+
+---
+
+### Courbe puissance vs nombre de sites
+
+```{r courbe-pow-sites, fig.width=7.5, fig.height=5}
+# Calculer dynamiquement la puissance pour différents nombres de sites
+# (n_sim = 200 : suffisant pour une courbe, cohérent avec les mêmes paramètres)
+n_sites_seq <- c(25, 50, 75, 100, 150, 200)
+
+set.seed(7341)
+pow_vs_sites <- data.frame(
+  n_sites   = n_sites_seq,
+  puissance = sapply(n_sites_seq, function(n)
+    sim_pow_occu_d1(n, n_yr = 6, n_pass = 3,
+                    psi0 = 1.0, a_mos = -3, p_det = 0.5,
+                    ci_lvl = 0.95, n_sim = 200)
+  )
+)
+
+ggplot(pow_vs_sites, aes(x = n_sites, y = puissance)) +
+  geom_line(color = '#085041', linewidth = 1.2) +
+  geom_point(size = 3.5, color = '#085041') +
+  geom_hline(yintercept = 0.80, linetype = 'dashed',
+             color = 'red', linewidth = 0.8) +
+  annotate('text', x = 30, y = 0.83,
+           label = 'Seuil 80%', color = 'red', size = 3.5) +
+  geom_vline(xintercept = 150, linetype = 'dotted',
+             color = '#633806', linewidth = 0.8) +
+  annotate('text', x = 155, y = 0.25,
+           label = '~150 sites nécessaires', color = '#633806',
+           size = 3.2, hjust = 0) +
+  annotate('point', x = 25, y = 0.144, color = 'red', size = 4) +
+  annotate('text', x = 33, y = 0.10,
+           label = 'Dispositif actuel\n(25 sites, 14.4 %)',
+           color = 'red', size = 3) +
+  scale_y_continuous(limits = c(0, 1),
+                     labels = scales::percent_format(),
+                     breaks = seq(0, 1, 0.1)) +
+  scale_x_continuous(breaks = c(25, 50, 75, 100, 150, 200)) +
+  labs(
+    title    = "Puissance du modèle d'occupancy selon le nombre de sites",
+    subtitle = 'α_MOS11 = -3 | p = 0.5 | 6 ans × 3 passages | IC 95 % | 200 simulations',
+    x = 'Nombre de sites', y = 'Puissance empirique'
+  ) +
+  theme_bw(base_size = 12)
+```
+
+> ### Lecture du graphique - Puissance vs nombre de sites
+>
+> La courbe illustre la progression de la puissance du modèle d'occupancy
+> en fonction du nombre de sites, pour un effet fort ($\alpha_{\text{MOS11}}
+> = -3$), une détectabilité de 50 % par passage, et 6 ans × 3 passages.
+>
+> **Dispositif actuel (25 sites, point rouge) : 14.4 %.**
+> C'est le point de départ et le plus préoccupant. Avec seulement 25 sites,
+> la puissance est de 14.4 % : dans **85.6 % des études** reproduisant ce
+> design avec un effet fort réel, on conclurait à tort à l'absence d'effet.
+> Le dispositif actuel est donc statistiquement insuffisant pour tirer des
+> conclusions quantitatives fiables sur l'effet de MOS11 sur $\psi$.
+>
+> **Progression de la courbe :**
+>
+> | Nombre de sites | Puissance | Interprétation |
+> |:-:|:-:|--------|
+> | 25 | 14.4 % | Dispositif actuel , très insuffisant |
+> | 50 | 41.0 % | Doublé le nb de sites , encore insuffisant |
+> | 75 | 52.5 % | Triplé , toujours sous le seuil |
+> | 100 | 70.0 % | Quadruplé , proche mais insuffisant |
+> | 150 | 90.0 % | **Seuil 80 % atteint et dépassé** |
+> | 200 | 96.5 % | Puissance très élevée |
+>
+> **Le seuil de 80 % est atteint entre 100 et 150 sites**, plus précisément
+> autour de **~120–130 sites** d'après la forme de la courbe. La ligne
+> pointillée à 150 sites est une borne conservative : à 150 sites, la
+> puissance atteint **90 %**, ce qui laisse une marge confortable au-delà
+> du seuil conventionnel.
+>
+> **Ce que la forme de la courbe enseigne :**
+> La progression n'est pas linéaire , elle ralentit à mesure qu'on
+> s'approche de 100 %. Entre 25 et 50 sites, le gain est de +26.6 points
+> (le plus fort). Entre 150 et 200 sites, il n'est plus que de +6.5 points.
+> Cela signifie que les premiers sites supplémentaires apportent le plus
+> d'information : **passer de 25 à 75 sites** (tripler le dispositif)
+> serait déjà une amélioration substantielle (+38 points de puissance),
+> même si le seuil de 80 % n'est pas encore atteint.
+>
+> **Conclusion opérationnelle :** pour que le modèle d'occupancy permette
+> d'interpréter l'effet de MOS11 sur $\psi$ avec confiance (puissance ≥ 80 %),
+> il faut viser **au minimum 120–150 sites**, soit 5 à 6 fois le dispositif
+> actuel. C'est la recommandation centrale issue de cette analyse de puissance.
+
+---
+
+### Design 2 : 20 sites permanents + 5 flottants par an
+
+```{r pow-occu-d2-fonction}
+# Simuler la puissance du modèle d'occupancy — Design 2 (n_yr = 6)
+sim_pow_occu_d2 <- function(n_perm, n_yr, n_pass, n_flott_yr,
+                              psi0, a_mos, p_det,
+                              ci_lvl = 0.95, n_sim = 500) {
+  z_wald <- qnorm(1 - (1 - ci_lvl) / 2)
+  n_occ  <- n_yr * n_pass
+  det <- vapply(seq_len(n_sim), function(i) {
+    mos_p <- rbeta(n_perm, 1.5, 4)
+    psi_p <- plogis(psi0 + a_mos * mos_p)
+    z_p   <- rbinom(n_perm, 1, psi_p)
+    y_p   <- matrix(0L, nrow = n_perm, ncol = n_occ)
+    for (s in which(z_p == 1)) y_p[s, ] <- rbinom(n_occ, 1, p_det)
+    n_flott <- n_flott_yr * n_yr
+    mos_f   <- rbeta(n_flott, 1.5, 4)
+    psi_f   <- plogis(psi0 + a_mos * mos_f)
+    z_f     <- rbinom(n_flott, 1, psi_f)
+    # Les flottants n'ont que n_pass observations réelles ; le reste est NA.
+    # unmarked ignore les NA dans Y : chaque site est évalué sur ses
+    # occasions disponibles uniquement. Ceci est une approximation du modèle
+    # multi-saisons ; un colext() serait plus rigoureux pour les données réelles.
+    y_f <- matrix(NA_integer_, nrow = n_flott, ncol = n_occ)
+    for (s in seq_len(n_flott)) {
+      y_f[s, 1:n_pass] <- if (z_f[s] == 1) rbinom(n_pass, 1, p_det) else 0L
+    }
+    y_all   <- rbind(y_p, y_f)
+    mos_all <- c(mos_p, mos_f)
+    z_all   <- c(z_p, z_f)
+    if (sum(z_all) < 2 | sum(z_all) > (nrow(y_all) - 2)) return(FALSE)
+    umf <- unmarkedFrameOccu(
+      y        = y_all,
+      siteCovs = data.frame(MOS11 = mos_all)
+    )
+    fit <- tryCatch(suppressWarnings(occu(~ 1 ~ MOS11, data = umf)),
+                    error = function(e) NULL)
+    if (is.null(fit)) return(FALSE)
+    vc <- tryCatch(vcov(fit), error = function(e) NULL)
+    if (is.null(vc) || any(is.nan(diag(vc)) | diag(vc) < 0)) return(FALSE)
+    cf  <- coef(fit); se <- sqrt(diag(vc))
+    idx <- grep('psi\\(MOS11\\)', names(cf))
+    if (length(idx) == 0) return(FALSE)
+    !is.na(cf[idx] + z_wald * se[idx]) && (cf[idx] + z_wald * se[idx]) < 0
+  }, logical(1))
+  round(mean(det, na.rm = TRUE), 3)
+}
+```
+
+```{r pow-occu-d2-resultats}
+set.seed(42)
+res_occu_d2 <- data.frame(
+  Effet     = rep(c('Fort (α=-3)', 'Modéré (α=-2)'), each = 2),
+  IC        = rep(c('95%', '90%'), 2),
+  Puissance = c(
+    sim_pow_occu_d2(20, 6, 3, 5, 1.0, -3, 0.5, 0.95),
+    sim_pow_occu_d2(20, 6, 3, 5, 1.0, -3, 0.5, 0.90),
+    sim_pow_occu_d2(20, 6, 3, 5, 1.0, -2, 0.5, 0.95),
+    sim_pow_occu_d2(20, 6, 3, 5, 1.0, -2, 0.5, 0.90)
+  )
+)
+res_occu_d2
+```
+
+> ### Interprétation - Comparaison D1 vs D2 (occupancy)
+>
+> | Effet | IC | Design 1 | Design 2 | Gain |
+> |-------|:--:|:--------:|:--------:|:----:|
+> | Fort (α=−3) | 95 % | **0.144** | **0.312** | +0.168 |
+> | Fort (α=−3) | 90 % | **0.282** | **0.468** | +0.186 |
+> | Modéré (α=−2) | 95 % | **0.064** | **0.158** | +0.094 |
+> | Modéré (α=−2) | 90 % | **0.204** | **0.302** | +0.098 |
+>
+> Contrairement au GLM où les deux designs étaient quasi-équivalents
+> (~1–2 points d'écart), le modèle d'occupancy révèle un **gain réel et
+> substantiel du Design 2 sur le Design 1** : +16.8 points pour l'effet
+> fort à IC 95 %, +18.6 points à IC 90 %.
+>
+> **Pourquoi ce gain est plus visible qu'avec le GLM ?**
+> Dans le GLM binomial agrégé, les flottants contribuent uniquement via
+> leur nombre de visites (3 sur 18), ce qui les rend statistiquement faibles.
+> Dans le modèle d'occupancy, les flottants contribuent également via leur
+> **pattern de détection** (présence/absence à chaque passage), qui
+> informe sur $p$ et donc indirectement sur $\psi$. Le modèle exploite
+> ainsi davantage l'information apportée par chaque site, même faiblement
+> visité.
+>
+> **Malgré ce gain, les deux designs restent très insuffisants.**
+> Le Design 2 atteint au mieux 46.8 % de puissance (effet fort, IC 90 %),
+> soit moins de la moitié du seuil conventionnel de 80 %. Pour l'effet
+> modéré, la puissance plafonne à 30.2 % , la probabilité de manquer
+> un effet réel dépasse 70 % dans tous les scénarios.
+>
+> La recommandation reste identique : **120–150 sites** sont nécessaires
+> pour atteindre une puissance de 80 % avec le modèle d'occupancy,
+> indépendamment du design choisi entre D1 et D2.
+
+--- 
+
+## Section 3.2.2 - Modèles d'occupancy sur données réelles
+
+### Formatage des données pour `unmarked`
+
+Le package `unmarked` exige : matrice $Y$ (sites × occasions), `siteCovs`
+(covariables fixes par site), `obsCovs` (covariables variant par visite).
+On agrège sur toutes les années en prenant le **maximum de présence** par
+`(maille × passage)` , approximation justifiée, un modèle multi-saisons
+(MacKenzie et al. 2003) serait plus rigoureux.
+
+```{r format-unmarked}
+# Agrégation sur toutes les années : max présence par maille × passage.
+# Hypothèse d'un modèle statique (MacKenzie et al. 2002) — l'occupancy
+# est supposée constante sur 2018–2025. Un modèle colext() (MacKenzie 2003)
+# serait nécessaire pour estimer une tendance d'occupancy dans le temps.
+# Matrice Y : max présence par maille × passage (toutes années)
+y_agg <- abond %>%
+  group_by(Code_Maille, Numero_Passage) %>%
+  summarise(pres_max = max(presence), .groups = 'drop') %>%
+  pivot_wider(
+    names_from   = Numero_Passage,
+    values_from  = pres_max,
+    names_prefix = 'pass_'
+  ) %>%
+  arrange(Code_Maille)
+
+y_mat <- y_agg %>% select(-Code_Maille) %>% as.matrix()
+
+site_cvs <- abond %>%
+  distinct(Code_Maille, MOS11) %>%
+  arrange(Code_Maille)
+
+obs_cvs <- list(
+  Passage = matrix(
+    rep(seq_len(ncol(y_mat)), nrow(y_mat)),
+    nrow = nrow(y_mat), byrow = TRUE
+  )
+)
+
+umf_reel <- unmarkedFrameOccu(
+  y        = y_mat,
+  siteCovs = data.frame(MOS11 = site_cvs$MOS11),
+  obsCovs  = obs_cvs
+)
+summary(umf_reel)
+```
+
+> ### Résultat - Formatage des données pour `unmarked`
+>
+> Le résumé de l'objet `unmarkedFrameOccu` révèle la structure exacte
+> des données transmises au modèle d'occupancy :
+>
+> **Structure générale :**
+> 52 sites sont inclus dans l'analyse, avec un maximum de 4 occasions
+> de détection par site (4 passages possibles) et une moyenne de 3.88
+> passages effectivement réalisés. Les 6 valeurs `NA` correspondent aux
+> sites qui n'ont pas eu de 4ème passage , le modèle les traite
+> correctement comme des données manquantes, sans les considérer comme
+> des absences.
+>
+> **Détections :**
+> Sur 208 occasions au total (52 sites × ~4 passages), **7 détections**
+> ont été enregistrées sur **4 sites distincts**. Les 195 occasions
+> restantes sont des absences confirmées. Ce taux de détection brut de
+> 3.5 % (7/202 occasions renseignées) est extrêmement faible et
+> conditionne toute la suite de l'analyse : c'est lui qui provoque la
+> non-convergence des modèles et la faible puissance documentée en
+> Section 3.2.1.
+>
+> **Covariable de site - MOS11 :**
+> La distribution de MOS11 confirme le gradient large documenté à
+> l'Étape 6 : minimum 0.18 %, médiane 16.9 %, maximum 78.6 %. Ce gradient
+> est en principe favorable à la modélisation , mais les 7 détections
+> sont toutes concentrées dans les mailles à MOS11 < 1.5 %, soit
+> l'extrémité inférieure du gradient. Le reste (MOS11 > 1.5 %) est
+> biologiquement inerte pour *Vipera aspis* dans ce jeu de données.
+>
+> **Covariable de visite - Passage :**
+> Le numéro de passage varie de 1 à 4, avec une moyenne de 2.5,
+> ce qui confirme une répartition équilibrée des visites entre les
+> quatre passages. Cette covariable sera testée comme prédicteur de
+> la détectabilité $p$ dans les modèles m2 et m3.
+>
+> **Hypothèse de stationnarité :**
+> L'agrégation par maximum de présence sur 2018–2025 suppose que
+> l'occupancy est constante sur toute la période. Cette hypothèse est
+> une simplification : un modèle `colext()` (MacKenzie et al. 2003)
+> permettrait d'estimer des dynamiques de colonisation et d'extinction
+> locales, mais dépasse le cadre de ce projet et nécessiterait encore
+> plus de données que le modèle statique.
+
+---
+
+### Sélection de modèles par AIC
+
+On compare 4 modèles testant deux questions indépendantes :
+(1) MOS11 affecte-t-il $\psi$ ? (2) le passage affecte-t-il $p$ ?
+
+> **Note sur le codage de `Passage` :** dans `occu(~ Passage ~ MOS11)`,
+> `Passage` est traité comme une **variable continue** (valeurs 1, 2, 3),
+> ce qui impose une tendance linéaire de la détectabilité au fil de la saison.
+> Utiliser `factor(Passage)` lèverait cette contrainte mais consommerait
+> 2 paramètres supplémentaires. Avec seulement 7 détections disponibles,
+> la version continue est plus parcimonieuse et statistiquement justifiée.
+> Le ΔAIC = 1.64 entre m1 et m3 indique de toute façon que cet effet reste faible.
+
+```{r modeles-occupancy}
+# Ajuster les 4 modèles candidats
+m0 <- occu(~ 1 ~ 1,           data = umf_reel)
+m1 <- occu(~ 1 ~ MOS11,       data = umf_reel)
+m2 <- occu(~ Passage ~ 1,     data = umf_reel)
+m3 <- occu(~ Passage ~ MOS11, data = umf_reel)
+```
+
+```{r selection-aic}
+fl <- fitList(m0 = m0, m1 = m1, m2 = m2, m3 = m3)
+modSel(fl)
+```
+
+```{r resume-m1}
+summary(m1)
+```
+
+```{r resume-m3}
+summary(m3)
+```
+
+> ### Résultat - Sélection AIC et interprétation des modèles
+>
+> **Tableau de sélection AIC :**
+>
+> | Modèle | Structure | nPars | AIC | ΔAIC | Poids AIC |
+> |--------|-----------|:-----:|:---:|:----:|:---------:|
+> | **m1** | **ψ(MOS11), p(.)** | **3** | **42.03** | **0.00** | **0.689** |
+> | m3 | ψ(MOS11), p(Passage) | 4 | 43.67 | 1.64 | 0.304 |
+> | m0 | ψ(.), p(.) | 2 | 52.00 | 9.97 | 0.005 |
+> | m2 | ψ(.), p(Passage) | 3 | 53.69 | 11.65 | 0.002 |
+>
+> #### 1. MOS11 est indispensable (ΔAIC > 9)
+>
+> L'écart entre les modèles avec et sans MOS11 est massif : ΔAIC = 9.97
+> entre m1 et m0, ΔAIC = 11.65 entre m3 et m2. Dans les deux cas,
+> l'amélioration de la vraisemblance apportée par MOS11 sur $\psi$ est
+> très supérieure à la pénalité d'un paramètre supplémentaire. Les modèles
+> sans MOS11 (m0, m2) ont un poids AIC cumulé de seulement 0.7 % , ils
+> sont pratiquement exclus. **MOS11 est le prédicteur dominant de
+> l'occupancy de *Vipera aspis* à Bordeaux Métropole.**
+>
+> #### 2. Le passage n'améliore pas la détectabilité (ΔAIC = 1.64)
+>
+> L'écart entre m1 et m3 est de 1.64 point , inférieur au seuil
+> conventionnel de 2. Ajouter le numéro de passage comme covariable de
+> détection ne justifie pas le paramètre supplémentaire consommé. La
+> détectabilité est **homogène entre passages** : la probabilité de voir
+> une vipère présente ne varie pas significativement entre le 1er et le
+> 4ème passage de la saison. C'est une information utile pour le
+> protocole : il n'est pas nécessaire de privilégier un passage particulier.
+>
+> #### 3. Avertissements de non-convergence
+>
+> Les deux modèles sélectionnés (m1 et m3) émettent deux avertissements :
+> *"Model did not converge"* et *"Large or missing SE values"*. Ces
+> messages confirment la séparation quasi-complète documentée dans les
+> GLM : avec seulement 7 détections sur 202 occasions, l'algorithme
+> d'optimisation pousse $\hat{\alpha}_{\text{MOS11}}$ vers $-\infty$
+> sans trouver de maximum de vraisemblance fini.
+>
+> #### 4. Coefficients de m1 — ce qu'on peut et ne peut pas interpréter
+>
+> **Occupancy :**
+>
+> | Paramètre | Estimé | SE | z | p |
+> |-----------|:------:|:--:|:-:|:-:|
+> | Intercept ($\alpha_0$) | 0.12 | 1.04 | 0.116 | 0.908 |
+> | MOS11 ($\alpha_1$) | **−66.11** | 50.70 | −1.304 | 0.192 |
+>
+> $\hat{\alpha}_1 = -66.11$ est un artefact numérique — on ne peut pas
+> interpréter cette valeur comme "une augmentation de 1 unité de MOS11
+> réduit le logit de $\psi$ de 66 points". En revanche, le **signe négatif
+> est robuste** et biologiquement cohérent : MOS11 réduit l'occupancy de
+> *Vipera aspis*. La p-value de 0.192 ne signifie pas l'absence d'effet ,
+> elle reflète l'instabilité numérique et la très faible puissance (14.4 %).
+>
+> **Détection :**
+>
+> | Paramètre | Estimé | SE | z | p |
+> |-----------|:------:|:--:|:-:|:-:|
+> | Intercept ($\beta_0$) | −0.406 | 0.647 | −0.628 | 0.530 |
+>
+> $$\hat{p} = \text{logistic}(-0.406) \approx \mathbf{40.0\,\%} \text{ par passage}$$
+>
+> C'est le résultat **le plus fiable et le plus utile** de tout le modèle
+> d'occupancy. Contrairement aux coefficients d'occupancy, l'estimation
+> de $p$ n'est pas affectée par la séparation quasi-complète car elle
+> repose sur les patterns de détection au sein des 4 sites occupés.
+> $\hat{p} \approx 40\,\%$ signifie que lors d'un passage sur un site
+> réellement occupé par *Vipera aspis*, la probabilité de la détecter
+> est de 40 %. La probabilité de manquer une vipère présente sur
+> **3 passages consécutifs** est alors :
+>
+> $$(1 - 0.40)^3 = 0.60^3 = \mathbf{21.6\,\%}$$
+>
+> Autrement dit, même avec 3 passages, on a encore 21.6 % de chances
+> de ne jamais détecter une vipère pourtant présente. Cela justifie
+> pleinement le protocole multi-passages et souligne que le GLM,
+> en ignorant $p$, sous-estimait l'occupancy réelle d'un facteur
+> approximatif de $\frac{1}{p} \approx 2.5$.
+>
+> #### 5. Modération par l'analyse de puissance
+>
+> Avec une puissance de 14.4 % pour l'effet fort à IC 95 %, la
+> p-value de 0.192 sur $\alpha_1$ ne permet pas de conclure à l'absence
+> d'effet de MOS11. Dans 85.6 % des études de même design avec un effet
+> fort réel, on obtiendrait une p-value non significative. Ce résultat
+> illustre exactement pourquoi l'analyse de puissance doit **précéder**
+> l'interprétation des résultats : sans elle, on risquerait de conclure
+> à tort que MOS11 n'a pas d'effet sur l'occupancy de *Vipera aspis*.  
+
+---
+
+### Visualisation des prédictions d'occupancy
+
+```{r plot-occupancy, fig.width=8.5, fig.height=5.5}
+nd_psi <- data.frame(MOS11 = seq(0, 0.05, by = 0.001))
+pr_psi <- predict(m1, type = 'state', newdata = nd_psi)
+
+ggplot(pr_psi, aes(x = nd_psi$MOS11)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper),
+              fill = '#1D9E75', alpha = 0.2) +
+  geom_line(aes(y = Predicted), color = '#085041', linewidth = 1.2) +
+  geom_rug(
+    data = site_cvs %>% filter(MOS11 <= 0.05),
+    aes(x = MOS11), inherit.aes = FALSE, alpha = 0.6, color = '#085041'
+  ) +
+  annotate('rect', xmin = 0.015, xmax = 0.05, ymin = 0, ymax = 1,
+           fill = 'grey80', alpha = 0.4) +
+  annotate('text', x = 0.032, y = 0.9,
+           label = 'Zone sans\ndétection', color = 'grey40', size = 3) +
+  annotate('text', x = 0.004, y = 0.12,
+           label = '⚠ Non-convergence\nIC non fiables',
+           color = 'red', size = 2.8) +
+  scale_x_continuous(labels = scales::percent_format()) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1),
+                     breaks = seq(0, 1, 0.1)) +
+  labs(
+    title    = "Probabilité d'occupancy de Vipera aspis — modèle m1",
+    subtitle = 'ψ ~ MOS11 | buffer 500 m | tirets = valeurs observées de MOS11',
+    x = 'Fraction imperméabilisée (MOS11)',
+    y = "Probabilité d'occupancy ψ̂"
+  ) +
+  theme_bw(base_size = 12)
+```
+
+> ### Lecture du graphique - Probabilité d'occupancy de *Vipera aspis*
+>
+> **Valeurs de départ et d'arrivée :**
+> La courbe part de $\hat{\psi} \approx 53\,\%$ à MOS11 = 0 % et descend
+> à $\hat{\psi} \approx 5\,\%$ à MOS11 = 5 %. L'occupancy est divisée
+> par **~10** sur seulement 5 points de pourcentage d'imperméabilisation
+> — une chute biologiquement très abrupte, cohérente avec le seuil
+> écologique identifié autour de 1.5 % dans les GLM.
+>
+> **Note sur l'intercept :** $\hat{\psi}(0) \approx 53\,\%$ correspond à
+> $\text{logistic}(0.12) = 53\,\%$. Cette valeur est extrapolée hors du
+> support observé car aucune maille n'a MOS11 = 0 dans les données
+> (minimum observé : 0.18 %). Elle doit être interprétée avec précaution.
+>
+> **L'enveloppe de confiance (zone verte) :**
+> Elle est très large sur toute la gamme représentée, particulièrement
+> entre 0 et 1.5 % où les détections sont concentrées. À MOS11 = 0,
+> l'IC s'étend de ~10 % à ~90 % — pratiquement toute la plage possible
+> pour une probabilité. Cette largeur extrême reflète directement la
+> non-convergence du modèle et la faible puissance (14.4 %) : avec
+> seulement 7 détections sur 4 sites, le modèle ne peut pas estimer
+> $\psi$ avec précision. Les IC ne sont donc **pas interprétables
+> quantitativement**.
+>
+> **La zone grisée (MOS11 > 1.5 %) :**
+> Elle matérialise la région sans aucune détection dans les données.
+> C'est la zone de séparation quasi-complète : 48 mailles sur 52 ont
+> MOS11 > 1.5 % et présentent une absence totale de *Vipera aspis*.
+> La courbe dans cette zone est entièrement extrapolée — le modèle
+> n'a aucune information empirique pour contraindre $\psi$ au-delà
+> de ce seuil.
+>
+> **Le rug plot (tirets en bas de figure) :**
+> Les tirets représentent les vraies valeurs de MOS11 des 52 mailles.
+> Deux groupes sont visibles : une concentration dense entre 0 et 1 %
+> (les 4 mailles avec détection et quelques mailles sans détection à
+> très faible imperméabilisation) et des tirets isolés entre 1.5 %
+> et 5 %. Au-delà de 5 %, aucun tiret n'apparaît sur le graphique
+> car la fenêtre est limitée à 0–5 % — mais 30 des 52 mailles ont
+> MOS11 > 5 %, toutes avec absence totale.
+>
+> **Conclusion :** ce graphique illustre visuellement pourquoi la
+> quantification de l'effet de MOS11 est impossible avec ce design.
+> La relation $\psi$ ~ MOS11 ne peut être estimée que sur 0–1.5 %
+> du gradient, là où les données sont présentes. Au-delà, la courbe
+> est une projection du modèle sans ancrage empirique. Malgré cette
+> limite, la direction de l'effet est claire et robuste : plus
+> l'imperméabilisation augmente, plus l'occupancy de *Vipera aspis*
+> diminue, avec une chute rapide dès les premières fractions de
+> surface artificialisée.
+
+---
+
+# Synthèse et conclusions
+
+---
+
+## Tableau récapitulatif
+
+| Méthode | Objectif | Résultat | Apport |
+|---------|----------|----------|--------|
+| GLM Binomial agrégé | Effet MOS11 sur présence |  Séparation complète | Direction confirmée ($\beta_1 < 0$) |
+| GLM Poisson | Effet MOS11 sur abondance |  Séparation complète | Confirme le diagnostic |
+| Puissance GLM (Beta) | Robustesse du design |  | D1 : 75.9 % (fort, IC 95 %) - juste sous le seuil |
+| Puissance GLM (Uniforme) | Sensibilité à la distribution |  | D1 ≈ D2 quelle que soit la loi - écart < 2 pts |
+| Modèle d'occupancy | Séparation $\psi$ et $p$ |  Non-convergence | $\hat{p} \approx 40\,\%$ par passage |
+| Puissance occupancy | Robustesse du design |  | D1 : 14.4 %, D2 : 31.2 % - ~120–150 sites nécessaires |
+
+---
+
+## Ce qui est établi avec certitude
+
+*Vipera aspis* est **intolérante à l'imperméabilisation urbaine**. Un seuil
+écologique net existe autour de MOS11 ≈ 1.5 % : les 7 détections enregistrées
+sur l'ensemble de la période 2018–2025 sont exclusivement concentrées dans
+les 4 mailles ayant MOS11 < 1.5 %, tandis que les 48 mailles restantes,
+couvrant un gradient de 1.5 % à 78.6 %, présentent une absence totale.
+Ce résultat est cohérent et robuste entre toutes les méthodes testées.
+La sélection de modèles par AIC (ΔAIC = 9.97 entre m1 et m0) confirme que
+MOS11 est la covariable dominante de l'occupancy, avec un poids de preuve
+de 98.9 % en faveur des modèles incluant MOS11.
+
+---
+
+## Ce qui reste incertifiable avec ce design
+
+L'effet **quantitatif** de MOS11 sur $\psi$ ne peut pas être estimé : la
+séparation quasi-complète rend tous les modèles non convergents
+($\hat{\alpha}_1 \approx -66$, SE = 50.7, p = 0.192). Les analyses de
+puissance éclairent la raison de cette limite :
+
+- **GLM binomial** : puissance de 75.9 % pour un effet fort à IC 95 %
+  , juste sous le seuil de 80 %, et seulement 29.5 % pour un effet modéré.
+- **Modèle d'occupancy** : puissance de 14.4 % (D1) et 31.2 % (D2) pour
+  un effet fort à IC 95 % , très loin du seuil.
+
+Tout résultat non significatif sur MOS11 dans ce design doit donc être
+interprété comme un **manque de puissance**, non comme une absence d'effet
+biologique.
+
+---
+
+## Apport spécifique des modèles d'occupancy
+
+$\hat{p} = \text{logistic}(-0.406) \approx 40.0\,\%$ par passage est
+une information inaccessible au GLM. Cette valeur implique que la
+probabilité de manquer une vipère présente sur 3 passages consécutifs
+est $(1 - 0.40)^3 = 21.6\,\%$ , non négligeable. Sans correction de
+détectabilité, le GLM sous-estimait l'occupancy réelle d'un facteur
+approximatif de $\frac{1}{\hat{p}} \approx 2.5$. Les modèles d'occupancy
+corrigent ce biais structurel, même si leurs coefficients d'occupancy
+ne convergent pas dans ce jeu de données.
+
+---
+
+## Recommandations
+
+1. **Augmenter le nombre de sites à ~120–150** pour atteindre 80 % de
+   puissance avec le modèle d'occupancy pour un effet fort à IC 95 %,
+   conformément à la courbe puissance vs nombre de sites (Section 3.2.1).
+2. **Couvrir un gradient MOS11 plus large (0–30 %)** , les 52 sites
+   actuels sont tous concentrés sous 5 % d'imperméabilisation effective
+   pour les détections, ce qui empêche d'estimer la forme de la relation
+   $\psi$ ~ MOS11 au-delà du seuil de 1.5 %.
+3. **Le nombre de passages (3–4) est suffisant** pour estimer $p$ avec
+   une précision raisonnable ($\hat{p} \approx 40\,\%$, SE = 0.647).
+   C'est le **nombre de sites** qui est le facteur limitant structurel,
+   pas la répétition des passages.
+4. **Privilégier le Design 2** pour combiner suivi longitudinal
+   (permanents , utiles pour détecter des tendances temporelles
+   d'occupancy) et diversification spatiale (flottants placés
+   **stratégiquement** sur des zones à MOS11 élevé pour couvrir
+   l'ensemble du gradient, et non tirés aléatoirement).
+
+---
+
+# Carte des sites
+
+---
+
+## Vérification du système de coordonnées
+
+```{r verif-coordonnees}
+# Vérifier la plage de X et Y pour identifier la projection
+landuse_500 <- landUsePer %>%
+  filter(BufferSize == 500) %>%
+  select(ID, MOS11, X, Y)
+
+cat('Plage X :', range(landuse_500$X, na.rm = TRUE), '\n')
+cat('Plage Y :', range(landuse_500$Y, na.rm = TRUE), '\n')
+# X ~ 300000–1200000 et Y ~ 6000000–7200000 → Lambert 93 (EPSG:2154)
+# X ~ -5 à 10 et Y ~ 41 à 51               → WGS84 déjà (EPSG:4326)
+```
+
+## Préparation des données cartographiques
+
+```{r dat-carte}
+# Résumé par maille pour la carte
+dat_carte <- abond %>%
+  group_by(Code_Maille) %>%
+  summarise(
+    taux_pres  = mean(presence),
+    n_passages = n(),
+    n_detec    = sum(presence),
+    MOS11      = first(MOS11),
+    X          = first(X),
+    Y          = first(Y),
+    Statut     = first(Statut),
+    Nom_lieu   = first(Nom_lieu),
+    .groups    = 'drop'
+  ) %>%
+  mutate(
+    presence_obs = ifelse(n_detec > 0, 'Présence', 'Absence'),
+    MOS11_pct    = round(MOS11 * 100, 2)
+  )
+
+cat('Mailles totales :', nrow(dat_carte), '\n')
+cat('Mailles avec présence :', sum(dat_carte$n_detec > 0), '\n')
+```
+
+## Conversion Lambert 93 → WGS84
+
+```{r conversion-wgs84}
+# Conversion EPSG:2154 → EPSG:4326 (si X > 100000, coordonnées métriques)
+dat_sf <- dat_carte %>%
+  filter(!is.na(X) & !is.na(Y)) %>%
+  st_as_sf(coords = c('X', 'Y'), crs = 2154) %>%
+  st_transform(crs = 4326)
+
+dat_carte_wgs <- dat_carte %>%
+  filter(!is.na(X) & !is.na(Y)) %>%
+  mutate(
+    lon = st_coordinates(dat_sf)[, 1],
+    lat = st_coordinates(dat_sf)[, 2]
+  )
+
+cat('Centre approximatif :\n')
+cat('  lon :', round(mean(dat_carte_wgs$lon), 4), '\n')
+cat('  lat :', round(mean(dat_carte_wgs$lat), 4), '\n')
+```
+
+## Carte statique avec `ggplot2` + `sf`
+
+```{r carte-ggplot, fig.width=10, fig.height=7}
+# Carte des sites : présence/absence + MOS11 + statut
+ggplot(dat_carte_wgs, aes(x = lon, y = lat)) +
+  # Sites avec absence
+  geom_point(
+    data  = filter(dat_carte_wgs, presence_obs == 'Absence'),
+    aes(size = n_passages, color = MOS11_pct, shape = Statut),
+    alpha = 0.7
+  ) +
+  # Sites avec présence (rouge, en surbrillance)
+  geom_point(
+    data  = filter(dat_carte_wgs, presence_obs == 'Présence'),
+    aes(size = n_passages, shape = Statut),
+    color = '#E63946', alpha = 0.95
+  ) +
+  # Étiquettes des sites avec présence
+  geom_text(
+    data  = filter(dat_carte_wgs, presence_obs == 'Présence'),
+    aes(label = Nom_lieu),
+    size  = 2.8, vjust = -1.2, color = '#E63946', fontface = 'bold'
+  ) +
+  scale_color_gradientn(
+    colours = c('#1D9E75', '#EF9F27', '#633806'),
+    name    = 'MOS11 (%)',
+    labels  = function(x) paste0(x, '%')
+  ) +
+  scale_size_continuous(name = 'Nb passages', range = c(2, 6)) +
+  scale_shape_manual(
+    values = c('Pérenne' = 16, 'Flottante' = 17),
+    name   = 'Type de site'
+  ) +
+  coord_quickmap() +
+  labs(
+    title   = 'Sites de suivi herpétologique — Bordeaux Métropole',
+    subtitle = paste(
+      'Points rouges = mailles avec au moins 1 détection de Vipera aspis',
+      '| Couleur = MOS11 | Forme = statut du site'
+    ),
+    x = 'Longitude', y = 'Latitude',
+    caption = 'MOS11 : fraction imperméabilisée (buffer 500 m) | 2018–2025'
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    legend.position = 'right',
+    legend.box      = 'vertical',
+    plot.subtitle   = element_text(size = 9)
+  )
+```
+
+> ### Lecture de la carte - Sites de suivi herpétologique
+>
+> **Structure spatiale générale :**
+> Les 52 mailles de suivi couvrent l'ensemble de Bordeaux Métropole,
+> s'étendant en longitude de −0.85° à −0.45° et en latitude de 44.75°
+> à 45.08°. La distribution spatiale est relativement homogène sur
+> le territoire métropolitain, à l'exception d'une concentration
+> plus dense dans la partie centrale et nord-est de la métropole.
+>
+> **Localisation des détections (points rouges) :**
+> Les 4 mailles avec au moins une détection de *Vipera aspis* sont
+> toutes situées dans le **secteur nord-ouest** de la métropole,
+> entre −0.82° et −0.74° de longitude et 44.90° et 44.96° de latitude.
+> Trois sites sont identifiés par leurs étiquettes :
+> **Lagune Guitoune**, **Segolprintemps** et **Lagune Plate**.
+> Ces trois sites sont géographiquement proches, ce qui suggère
+> l'existence d'un **noyau de population** de *Vipera aspis* dans
+> ce secteur nord-ouest, probablement associé à des milieux humides
+> (lagunoïdes) peu urbanisés.
+>
+> **Gradient MOS11 et distribution spatiale :**
+> La couleur des points révèle une structuration spatiale claire du
+> gradient d'imperméabilisation. Les sites à faible MOS11 (vert foncé,
+> < 5 %) sont majoritairement localisés en périphérie ouest et
+> nord-ouest de la métropole , précisément là où les détections ont
+> lieu. Les sites à MOS11 élevé (orange à marron, > 40 %) sont
+> concentrés dans la partie centrale et sud-est, correspondant aux
+> zones urbanisées denses de l'agglomération bordelaise. Cette
+> structuration spatiale confirme visuellement la séparation
+> quasi-complète documentée dans les GLM : les zones à forte
+> imperméabilisation, biologiquement inaccessibles à *Vipera aspis*,
+> correspondent aux espaces les plus urbanisés de la métropole.
+>
+> **Type de site — uniquement des flottants :**
+> La légende indique que tous les points ont la forme de **triangles**
+> (sites flottants). L'absence de cercles (sites pérennes) sur la carte
+> suggère que soit tous les sites du dispositif sont classés comme
+> flottants dans `biodivercite`, soit la variable `Statut` n'est pas
+> renseignée pour les sites pérennes, ce qui mérite une vérification
+> dans le fichier source.
+>
+> **Nombre de passages (taille des points) :**
+> La taille des triangles est proportionnelle au nombre de passages
+> effectués. Les 3 sites avec détection (Lagune Guitoune, Segolprintemps,
+> Lagune Plate) présentent des triangles de taille intermédiaire (~10–15
+> passages), ce qui correspond à un suivi sur plusieurs années.
+> Certains sites sans détection ont des triangles plus petits
+> (~3–5 passages), reflétant un effort d'échantillonnage plus faible.
+>
+> **Conclusion visuelle :**
+> La carte confirme et spatialise les résultats statistiques :
+> *Vipera aspis* est cantonnée à un secteur géographique restreint
+> du nord-ouest de Bordeaux Métropole, caractérisé par de faibles
+> niveaux d'imperméabilisation. L'espèce est absente de la totalité
+> des zones urbanisées, quelle que soit leur localisation dans la
+> métropole. Ce confinement spatial, cohérent avec le seuil écologique
+> de MOS11 ≈ 1.5 % identifié dans les analyses, souligne l'importance
+> de préserver les enclaves naturelles peu imperméabilisées du
+> nord-ouest métropolitain comme refuges potentiels pour l'espèce.
+
+---
+
+## Carte interactive avec `leaflet` *(visualisation complémentaire)*
+
+La carte `ggplot2` ci-dessus est la figure principale du rapport (statique,
+exportable en PDF). La carte `leaflet` ci-dessous est un **outil de
+visualisation complémentaire** : elle permet d'explorer les sites de façon
+interactive (zoom, clic sur chaque point pour obtenir les détails du site).
+Elle n'est pas requise par le cahier des charges mais apporte une plus-value
+pour l'exploration des données et la présentation orale.
+
+> `leaflet` n'est pas dans la liste des packages autorisés pour
+> l'évaluation. Cette carte est produite à titre de complément visuel
+> uniquement. La carte `ggplot2` de la section précédente est la version
+> officielle du rapport.
+
+```{r carte-leaflet, message=FALSE, warning=FALSE}
+library(leaflet)
+
+# Palette de couleurs pour le gradient MOS11
+pal <- colorNumeric(
+  palette = c('#1D9E75', '#EF9F27', '#633806'),
+  domain  = dat_carte_wgs$MOS11_pct
+)
+
+leaflet(dat_carte_wgs) %>%
+  addProviderTiles('CartoDB.Positron') %>%
+  # Sites sans détection
+  addCircleMarkers(
+    data        = filter(dat_carte_wgs, presence_obs == 'Absence'),
+    lng         = ~lon, lat = ~lat,
+    radius      = ~sqrt(n_passages) * 2,
+    color       = ~pal(MOS11_pct),
+    fillColor   = ~pal(MOS11_pct),
+    fillOpacity = 0.7, weight = 1,
+    popup = ~paste0(
+      '<b>', Nom_lieu, '</b><br>',
+      'Statut : ', Statut, '<br>',
+      'MOS11 : ', MOS11_pct, '%<br>',
+      'Passages : ', n_passages, '<br>',
+      '<span style="color:grey">Aucune détection de Vipera aspis</span>'
+    )
+  ) %>%
+  # Sites avec détection (rouge, plus visibles)
+  addCircleMarkers(
+    data        = filter(dat_carte_wgs, presence_obs == 'Présence'),
+    lng         = ~lon, lat = ~lat,
+    radius      = ~sqrt(n_passages) * 2.5,
+    color       = '#E63946', fillColor = '#E63946',
+    fillOpacity = 0.9, weight = 2,
+    popup = ~paste0(
+      '<b>', Nom_lieu, '</b><br>',
+      'Statut : ', Statut, '<br>',
+      'MOS11 : ', MOS11_pct, '%<br>',
+      'Passages : ', n_passages, '<br>',
+      '<b style="color:#E63946">Vipera aspis détectée</b><br>',
+      'Taux de présence : ', round(taux_pres * 100, 1), '%'
+    )
+  ) %>%
+  addLegend(
+    pal      = pal, values = ~MOS11_pct,
+    title    = 'MOS11 (%)',
+    position = 'bottomright'
+  ) %>%
+  addLegend(
+    colors   = c('#E63946', '#1D9E75'),
+    labels   = c('Vipera aspis détectée', 'Absence'),
+    title    = 'Détection',
+    position = 'bottomleft'
+  )
+```
+
+> **Avantages de la carte interactive :**
+> En cliquant sur chaque point, on accède au nom du site, son statut
+> (pérenne/flottant), son taux d'imperméabilisation MOS11 et son nombre
+> de passages effectués (effort d'échantillonnage). La taille des cercles
+> est proportionnelle au nombre de passages. Cette visualisation confirme
+> rapidement que les 4 sites avec détection de *Vipera aspis* sont tous
+> situés dans les zones à MOS11 le plus faible de la métropole , résultat
+> parfaitement cohérent avec le seuil écologique de 1.5 % identifié dans
+> les analyses statistiques.
+
