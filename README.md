@@ -20,7 +20,7 @@ L'artificialisation des sols menace-t-elle la vipère aspic (*Vipera aspis*) en 
 |---|---|
 | 1 | Nettoyage, harmonisation taxonomique et **reconstruction des absences** (données de présence seule) |
 | 2 | Imputation de la température (médiane en deux passes) et jointure des variables d'occupation du sol |
-| 3 | **GLM binomial** (présence) et **GLM de Poisson** (abondance) — diagnostic de séparation complète |
+| 3 | **GLM binomial** (présence) et **GLM de Poisson** (abondance) - diagnostic de séparation complète |
 | 4 | **Analyse de puissance par simulation** (1 000 réplications) : deux plans d'échantillonnage comparés |
 | 5 | **Modèles d'occupancy** (`unmarked`) séparant occupation ψ et détection p, sélection par AIC |
 | 6 | Puissance du modèle d'occupancy selon le nombre de sites |
